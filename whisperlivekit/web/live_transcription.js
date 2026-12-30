@@ -48,6 +48,9 @@ let reconnectAttempts = 0;
 let reconnectTimer = null;
 let shouldReconnect = false; // true while a session is active and not user-stopped
 let mediaStream = null; // capture stream, kept so MediaRecorder can restart on reconnect
+let microphoneStream = null;
+let displayStream = null;
+let startingRecording = false;
 
 waveCanvas.width = 60 * (window.devicePixelRatio || 1);
 waveCanvas.height = 30 * (window.devicePixelRatio || 1);
@@ -62,6 +65,11 @@ const linesTranscriptDiv = document.getElementById("linesTranscript");
 const timerElement = document.querySelector(".timer");
 const themeRadios = document.querySelectorAll('input[name="theme"]');
 const microphoneSelect = document.getElementById("microphoneSelect");
+const systemAudioInput = document.getElementById("systemAudioInput");
+if (isWebContext && systemAudioInput) {
+  systemAudioInput.checked = new URLSearchParams(window.location.search).get("systemAudio") === "1";
+  document.getElementById("systemAudioOption").hidden = false;
+}
 
 const settingsToggle = document.getElementById("settingsToggle");
 const settingsDiv = document.querySelector(".settings");
@@ -682,8 +690,23 @@ async function startRecording() {
       stream = await navigator.mediaDevices.getUserMedia(audioConstraints);
     }
 
-    mediaStream = stream;
+    microphoneStream = stream;
     audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    if (displayStream) {
+      if (displayStream.getAudioTracks()[0].readyState === "ended") {
+        throw new Error("System audio sharing ended. Start recording to share it again.");
+      }
+      const mixed = audioContext.createMediaStreamDestination();
+      // Leave headroom when microphone and playback are both active.
+      for (const input of [stream, displayStream]) {
+        const gain = audioContext.createGain();
+        gain.gain.value = 0.5;
+        audioContext.createMediaStreamSource(input).connect(gain);
+        gain.connect(mixed);
+      }
+      stream = mixed.stream;
+    }
+    mediaStream = stream;
     analyser = audioContext.createAnalyser();
     analyser.fftSize = 256;
     microphone = audioContext.createMediaStreamSource(stream);
@@ -734,11 +757,12 @@ async function startRecording() {
     shouldReconnect = true;
     updateUI();
   } catch (err) {
+    await stopRecording();
     if (window.location.hostname === "0.0.0.0") {
       statusText.textContent =
         "Error accessing microphone. Browsers may block microphone access on 0.0.0.0. Try using localhost:8000 instead.";
     } else {
-      statusText.textContent = "Error accessing microphone. Please allow microphone access.";
+      statusText.textContent = err.message || "Could not start audio capture.";
     }
     console.error(err);
   }
@@ -809,7 +833,10 @@ async function stopRecording() {
     microphone.disconnect();
     microphone = null;
   }
-  mediaStream = null;
+  for (const stream of [mediaStream, microphoneStream, displayStream]) {
+    stream?.getTracks().forEach((track) => track.stop());
+  }
+  mediaStream = microphoneStream = displayStream = null;
 
   if (analyser) {
     analyser = null;
@@ -852,23 +879,41 @@ async function stopRecording() {
 
 async function toggleRecording() {
   if (!isRecording) {
-    if (waitingForStop) {
+    if (waitingForStop || startingRecording) {
       console.log("Waiting for stop, early return");
       return;
     }
-    console.log("Connecting to WebSocket");
+    startingRecording = true;
     try {
-      if (websocket && websocket.readyState === WebSocket.OPEN) {
-        await configReady;
-        await startRecording();
-      } else {
-        await setupWebSocket();
-        await configReady;
-        await startRecording();
+      // The browser requires the share picker to open directly from the click.
+      if (isWebContext && systemAudioInput?.checked) {
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true,
+          systemAudio: "include",
+        });
+        const [audioTrack] = displayStream.getAudioTracks();
+        if (!audioTrack) {
+          throw new Error("No shared audio. Select Entire Screen and enable Share system audio.");
+        }
+        audioTrack.addEventListener("ended", () => {
+          if (isRecording) {
+            stopRecording();
+          }
+        }, { once: true });
       }
+      if (!websocket || websocket.readyState !== WebSocket.OPEN) {
+        await setupWebSocket();
+      }
+      await configReady;
+      await startRecording();
     } catch (err) {
-      statusText.textContent = "Could not connect to WebSocket or access mic. Aborted.";
+      displayStream?.getTracks().forEach((track) => track.stop());
+      displayStream = null;
+      statusText.textContent = err.message || "Could not start audio capture.";
       console.error(err);
+    } finally {
+      startingRecording = false;
     }
   } else {
     console.log("Stopping recording");
