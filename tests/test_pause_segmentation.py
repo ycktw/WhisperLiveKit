@@ -13,6 +13,7 @@ from whisperlivekit.audio_processor import (
     SENTINEL,
     AudioProcessor,
 )
+from whisperlivekit.caption_events import EventTap
 from whisperlivekit.config import WhisperLiveKitConfig
 from whisperlivekit.diff_protocol import DiffTracker
 from whisperlivekit.metrics_collector import SessionMetrics
@@ -127,6 +128,9 @@ def _boundary_processor(
     processor.is_stopping = False
     processor._any_asr_output = False
     processor._silent_backend_warned = False
+    processor.event_tap = EventTap()  # no-op sink; emission must not fail
+    processor._last_asr_prov = ""
+    processor.processing_error = None
     processor._prune_state_tokens = lambda: None
     return processor
 
@@ -337,6 +341,18 @@ def test_in_progress_pause_is_stable_in_full_and_diff_modes():
     assert reconstructed_lines[-1]["speaker"] == -2
     assert len(message["new_lines"]) == 1
 
+    # The line after the pause grows with every token and is sent again each time.
+    for token in (ASRToken(4.2, 5.0, " after"), ASRToken(5.0, 5.5, " the"), ASRToken(5.5, 6.0, " pause")):
+        state.new_tokens.append(token)
+        alignment.update()
+        lines = alignment.get_lines(audio_time=token.end)[0]
+        front_data = FrontData(status="active_transcription", lines=lines)
+        message = tracker.to_message(front_data)
+        reconstructed = reconstruct_state(message, reconstructed_lines)
+        assert reconstructed["lines"] == front_data.to_dict()["lines"]
+        assert len(reconstructed_lines) == message["n_lines"] == 3
+        assert len(message["new_lines"]) == 1
+
 
 @pytest.mark.asyncio
 async def test_full_mode_formatter_does_not_publish_in_progress_pause():
@@ -402,3 +418,40 @@ def test_diarization_lag_keeps_pause_behind_buffered_speech():
         tokens[1],
         tokens[3],
     ]
+
+
+@pytest.mark.asyncio
+async def test_words_after_a_long_pause_keep_their_stream_time():
+    from whisperlivekit.local_agreement.online_asr import OnlineASRProcessor
+
+    class ToneASR:
+        sep = " "
+        tokenizer = None
+        confidence_validation = False
+        buffer_trimming = "segment"
+        buffer_trimming_sec = 15.0
+
+        def transcribe(self, audio, init_prompt=""):
+            tone = np.flatnonzero(audio) / 16_000
+            return [ASRToken(tone[0], tone[-1], "word")]
+
+        def ts_words(self, result):
+            return result
+
+    processor = _boundary_processor()
+    processor.transcription = OnlineASRProcessor(ToneASR())
+    audio = np.zeros(2 * 16_000, dtype=np.float32)
+    audio[8_000:16_000] = 0.1  # one word from 0.5 to 1 s, then 1 s without words
+    for item in (
+        audio,
+        Silence(start=2.0, is_starting=True),
+        Silence(start=2.0, end=8.0, duration=6.0, has_ended=True),
+        audio,
+        Silence(start=10.0, is_starting=True),
+        SENTINEL,
+    ):
+        await processor.transcription_queue.put(item)
+
+    await processor.transcription_processor()
+
+    assert [token.start for token in processor.state.tokens] == pytest.approx([0.5, 8.5])

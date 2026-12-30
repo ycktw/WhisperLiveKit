@@ -45,7 +45,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from whisperlivekit.timed_objects import FrontData
+from whisperlivekit.timed_objects import FrontData, join_texts
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +140,11 @@ class TestState:
     status: str = ""
     error: str = ""
     translation_error: str = ""
+    # Display state derived from the caption event stream by the CaptionDisplay
+    # the harness was given (``TestHarness(caption_display=...)``). None when no
+    # display consumer asked for the stream — the FrontData-derived fields above
+    # remain the web snapshot path.
+    display: Optional[Any] = None
 
     @classmethod
     def from_front_data(cls, front_data: FrontData, audio_position: float = 0.0) -> "TestState":
@@ -164,15 +169,12 @@ class TestState:
     @property
     def text(self) -> str:
         """Full transcription: committed lines + buffer."""
-        parts = [l["text"] for l in self.lines if l.get("text")]
-        if self.buffer_transcription:
-            parts.append(self.buffer_transcription)
-        return " ".join(parts)
+        return join_texts([l.get("text") for l in self.lines] + [self.buffer_transcription])
 
     @property
     def committed_text(self) -> str:
         """Only committed (finalized) lines, no buffer."""
-        return " ".join(l["text"] for l in self.lines if l.get("text"))
+        return join_texts(l.get("text") for l in self.lines)
 
     @property
     def committed_word_count(self) -> int:
@@ -477,6 +479,7 @@ class TestHarness:
         feed(path, speed)   → feed entire audio file (simple mode)
         pause(duration)     → inject silence (triggers detection if > 5s)
         drain(seconds)      → let pipeline catch up
+        finalize()          → commit the pending hypothesis, keep the session open
         finish()            → flush and return final state
         cut()               → abrupt stop, return partial state
         wait_for(pred)      → wait for condition on state
@@ -488,13 +491,33 @@ class TestHarness:
         .metrics            → SessionMetrics (latency, RTF, etc.)
 
     Args:
-        All keyword arguments passed to AudioProcessor.
+        stream_events: collect the sample-clock stream events; required by
+            finalize().
+        caption_display: optional ``CaptionDisplay`` to feed the caption event
+            stream to; its ``state()`` is attached to every ``TestState`` as
+            ``.display``. None allocates no display state.
+        All other keyword arguments are passed to TranscriptionEngine.
         Common: model_size, lan, backend, diarization, vac.
     """
 
-    def __init__(self, **kwargs: Any):
+    def __init__(
+        self,
+        *,
+        stream_events: bool = False,
+        caption_display: Optional[Any] = None,
+        **kwargs: Any,
+    ):
         kwargs.setdefault("pcm_input", True)
         self._engine_kwargs = kwargs
+        self._stream_event_queue: Optional[asyncio.Queue] = (
+            asyncio.Queue() if stream_events else None
+        )
+        # The display model to feed the caption event stream to, so tests can
+        # read ``state.display``. Supplied by the caller (the model owns the
+        # hold clock and policy); None keeps the processor allocation-free.
+        self._caption_display = caption_display
+        self._flush_ref = 0
+        self._engine = None
         self._processor = None
         self._results_gen = None
         self._collect_task = None
@@ -517,8 +540,14 @@ class TestHarness:
             _engine_cache[cache_key] = TranscriptionEngine(**self._engine_kwargs)
 
         engine = _engine_cache[cache_key]
+        self._engine = engine
 
-        self._processor = AudioProcessor(transcription_engine=engine)
+        processor_kwargs = {"transcription_engine": engine}
+        if self._stream_event_queue is not None:
+            processor_kwargs["stream_event_queue"] = self._stream_event_queue
+        if self._caption_display is not None:
+            processor_kwargs["caption_display"] = self._caption_display
+        self._processor = AudioProcessor(**processor_kwargs)
         try:
             self._results_gen = await self._processor.create_tasks()
         except BaseException:
@@ -541,11 +570,20 @@ class TestHarness:
             if front_data.status == "error":
                 raise RuntimeError(front_data.error or "Transcription pipeline failed")
             self._state = TestState.from_front_data(front_data, self._audio_position)
+            # attach the display state (a snapshot copy) so a display consumer
+            # can read the caption stream's rendering state
+            if self._caption_display is not None:
+                self._state.display = self._caption_display.state()
             self._history.append(self._state)
             if self._on_update:
                 self._on_update(self._state)
 
     # ── Properties ──
+
+    @property
+    def engine(self):
+        """The shared TranscriptionEngine, for driving another session on it."""
+        return self._engine
 
     @property
     def state(self) -> TestState:
@@ -709,6 +747,29 @@ class TestHarness:
         Useful after feeding audio to allow the ASR backend to catch up.
         """
         await asyncio.sleep(seconds)
+
+    async def finalize(self, timeout: float = 30.0) -> TestState:
+        """Commit the pending hypothesis and keep the session open.
+
+        Returns:
+            TestState from the snapshot that holds the flushed words.
+
+        Raises:
+            RuntimeError: the harness was built without stream_events=True,
+                or the session can no longer be flushed.
+            TimeoutError: the flush has not completed within the budget.
+        """
+        if self._stream_event_queue is None:
+            raise RuntimeError("finalize() needs TestHarness(stream_events=True).")
+        self._flush_ref += 1
+        async with asyncio.timeout(timeout):
+            if not await self._processor.request_flush(ref=self._flush_ref):
+                raise RuntimeError("The session cannot be flushed.")
+            while True:
+                event = await self._stream_event_queue.get()
+                if event.kind == "flush_complete" and event.ref == self._flush_ref:
+                    break
+        return self._state
 
     # ── Finishing ──
 

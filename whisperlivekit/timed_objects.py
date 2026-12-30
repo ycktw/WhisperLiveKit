@@ -1,5 +1,6 @@
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 PUNCTUATION_MARKS = {'.', '!', '?', '。', '！', '？'}
 
@@ -105,6 +106,59 @@ class SpeakerSegment(Timed):
 @dataclass
 class Translation(TimedText):
     pass
+
+
+# Languages written without spaces between words (ISO 639 codes and NLLB scripts).
+_SPACELESS_LANGUAGES = frozenset({"zh", "cmn", "yue", "ja", "th", "km", "lo", "my", "bo", "dz"})
+_SPACELESS_SCRIPTS = frozenset({"jpan", "hans", "hant", "thai", "khmr", "laoo", "mymr", "tibt"})
+
+
+def is_spaceless_language(language: Optional[str]) -> bool:
+    """True for a language code such as ``ja``, ``zh-TW`` or ``jpn_Jpan``."""
+    parts = str(language or "").strip().lower().replace("_", "-").split("-")
+    return parts[0] in _SPACELESS_LANGUAGES or parts[-1] in _SPACELESS_SCRIPTS
+
+
+# The same scripts by code point: Thai, Lao, Tibetan, Myanmar, Khmer, kana and Han.
+_SPACELESS_CHAR_RE = re.compile(
+    "[\u0e00-\u0fff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u31f0-\u31ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]"
+)
+
+
+def is_spaceless_char(char: str) -> bool:
+    """True for a character of a script written without spaces between words."""
+    return bool(_SPACELESS_CHAR_RE.match(char))
+
+
+# Punctuation that follows the previous word without a space.
+_CLOSING_PUNCTUATION = frozenset(".,!?;:%)]}'’”»…。、！？，：；）」』】")
+
+
+def join_texts(parts: Iterable[Optional[str]]) -> str:
+    """Join the texts of lines and buffers into one transcript with single spaces."""
+    text = ""
+    for part in parts:
+        if not part:
+            continue
+        # Most backends put the spacing in the text; add it where it is missing.
+        if text and part[0] not in _CLOSING_PUNCTUATION and not (
+            is_spaceless_char(text[-1]) or is_spaceless_char(part[0])
+        ):
+            text += " "
+        text += part
+    return " ".join(text.split())
+
+
+def join_buffers(buffer_diarization: str, buffer_transcription: str, sep: str) -> str:
+    """Join the text waiting for a speaker with the unstable hypothesis that follows it.
+
+    With an empty ``sep`` the tokens carry their own spacing, so the hypothesis
+    can start in the middle of a word and must not get a space.
+    """
+    if sep:
+        return join_texts((buffer_diarization, buffer_transcription))
+    return join_texts((buffer_diarization + buffer_transcription,))
 
 @dataclass
 class HypothesisTail(TimedText):
@@ -235,10 +289,27 @@ class FrontData():
             _dict['error'] = self.error
         return _dict
 
+def reported_language(requested: Optional[str], detected: Iterable[Optional[str]]) -> str:
+    """The language to report: the requested one or, with auto-detection, the first detected one."""
+    if requested not in (None, "", "auto"):
+        return requested
+    return next(filter(None, detected), "unknown")
+
+
 @dataclass
 class ChangeSpeaker:
     speaker: int
     start: int
+
+
+@dataclass(eq=False)
+class FlushRequest:
+    """Queue marker asking the ASR to commit its pending hypothesis.
+
+    Unlike end of stream, the session keeps accepting audio afterwards.
+    """
+
+    ref: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -247,6 +318,7 @@ class AudioStreamEvent:
 
     kind: str
     timestamp: float
+    ref: Optional[int] = None
 
 @dataclass
 class State():

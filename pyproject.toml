@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "whisperlivekit"
-version = "0.2.28"
+version = "0.2.30"
 description = "Real-time speech-to-text models"
 readme = "README.md"
 authors = [{ name = "Quentin Fuxa" }]
@@ -42,13 +42,16 @@ test = [
     "pytest-asyncio>=0.21",
     "datasets>=2.14",
     "librosa",
-    "deepgram-sdk==7.8.1",
+    "deepgram-sdk==7.24.0",
+    "openai[realtime]==3.76.1",
     "psutil>=5.9",
     "matplotlib>=3.8",
+    "wyoming>=1.11",
 ]
 translation = ["nllw"]
 sentence_tokenizer = ["mosestokenizer", "wtpsplit"]
 funasr = ["funasr~=1.4.1"]
+cohere = ["transformers[audio]>=5.27,<6"]
 mlx-whisper = [
     'mlx>=0.11.0; sys_platform == "darwin" and platform_machine == "arm64"',
     'mlx-whisper>=0.4.0; sys_platform == "darwin" and platform_machine == "arm64"',
@@ -59,16 +62,24 @@ voxtral-mlx = [
     "mistral-common[audio]",
 ]
 # In-process MLX translation backend via mlx-lm (Hunyuan-MT as first config;
-# TranslateGemma etc. via the config registry). Requires mlx-lm>=0.31.3 which
-# pulls transformers>=5; conflicts with qwen3-asr-causal[streaming] which pins
+# TranslateGemma etc. via the config registry). Requires mlx-lm>=0.32.2 which
+# pulls transformers>=5.7; conflicts with qwen3-asr-causal[streaming] which pins
 # transformers==4.57.6. Declare the conflict below; install only one.
+# mlx-lm>=0.32.2 wants mlx>=0.32.2; the floor here is mlx-audio 0.6.10's
+# mlx>=0.32.4, so every MLX extra resolves on one mlx version.
 mlx-llm-mt = [
-    'mlx>=0.31.2,<0.32; sys_platform == "darwin" and platform_machine == "arm64"',
-    'mlx-lm>=0.31.3,<0.32; sys_platform == "darwin" and platform_machine == "arm64"',
+    'mlx>=0.32.4,<0.34; sys_platform == "darwin" and platform_machine == "arm64"',
+    'mlx-lm>=0.32.2,<0.33; sys_platform == "darwin" and platform_machine == "arm64"',
 ]
+mlx-qwen3-asr = [
+    'mlx>=0.11.0; sys_platform == "darwin" and platform_machine == "arm64"',
+    'mlx-qwen3-asr>=0.4.4,<0.5; sys_platform == "darwin" and platform_machine == "arm64"',
+]
+# mlx-audio 0.6.5+ asks for mlx>=0.32.4 (0.6.0-0.6.4 pin mlx==0.32.4 exactly).
+# 0.6.10 is the release the MLX backends are validated against.
 nemotron-mlx-asr = [
     'mlx>=0.11.0; sys_platform == "darwin" and platform_machine == "arm64"',
-    'mlx-audio>=0.5.1,<0.6; sys_platform == "darwin" and platform_machine == "arm64"',
+    'mlx-audio>=0.6.10,<0.7; sys_platform == "darwin" and platform_machine == "arm64"',
 ]
 voxtral-hf = [
     "transformers>=5.2.0; python_version >= '3.10'",
@@ -90,18 +101,32 @@ qwen3-streaming = [
     "qwen3-asr-causal[streaming]>=0.1.0",
 ]
 listen = ["sounddevice>=0.4.6"]
+mcp = ["mcp>=2.3,<3"]
+# The terminal caption view (whisperlivekit/tui.py). The pipeline and the web UI
+# do not need it — rich is only the TUI renderer's drawing dependency.
+tui = ["rich>=14.3.3"]
 cpu = ["torch>=2.6.0", "torchaudio>=2.0.0"]
 cu129 = [
     "torch>=2.6.0",
     "torchaudio>=2.0.0",
     'triton>=2.0.0; platform_machine == "x86_64" and (sys_platform == "linux" or sys_platform == "linux2")',
 ]
+# NeMo 3.1 is the first release that accepts patched Hydra, Lightning and fsspec,
+# and it requires Python 3.12. On Python 3.11 the NeMo extras install no NeMo.
+# NeMo 3.1.0 pins lhotse==2.0.0a6; naming that pre-release here lets uv releases
+# older than 0.13 accept it.
 diarization-sortformer = [
-    "nemo-toolkit[asr]>=3.0,<4",
+    "nemo-toolkit[asr]>=3.1,<4; python_version >= '3.12'",
+    "lhotse>=2.0.0a6; python_version >= '3.12'",
     "onnx>=1.22.0",
 ]
+# Same mlx-audio range as nemotron-mlx-asr so both extras install together.
+diarization-mlx-sortformer = [
+    'mlx-audio>=0.6.10,<0.7; sys_platform == "darwin" and platform_machine == "arm64"',
+]
 canary = [
-    "nemo-toolkit[asr]>=3.0,<4",
+    "nemo-toolkit[asr]>=3.1,<4; python_version >= '3.12'",
+    "lhotse>=2.0.0a6; python_version >= '3.12'",
     "kaldialign>=0.12.0",
     "onnx>=1.22.0",
 ]
@@ -114,9 +139,15 @@ diarization-diart = [
 ]
 
 [dependency-groups]
-dev = ["rich>=14.3.3", "ruff==0.16.*"]
+dev = ["rich>=14.3.3", "ruff>=0.16,<0.18"]
 
 [tool.uv]
+# qwen-asr lists gradio as a hard dependency, but only its demo script
+# imports it. qwen-asr also pins transformers==4.57.6, which keeps
+# huggingface-hub below 1.0; the gradio releases that accept that range
+# require pillow<13. Leaving gradio out lets every environment use one
+# current Pillow.
+exclude-dependencies = ["gradio"]
 # Resolve Diart's Python <3.13 dependency graph separately from Python 3.13.
 # Only lock the platforms Torch publishes wheels for. uv 0.13 (used by
 # Dependabot and the Docker images) rejects a fork that has no Torch wheel, and
@@ -129,7 +160,19 @@ environments = [
     "python_version >= '3.13' and sys_platform == 'darwin' and platform_machine == 'arm64'",
     "python_version >= '3.13' and sys_platform == 'win32' and platform_machine == 'AMD64'",
 ]
+# uv reads an entry with more than two extras as "all of these are mutually
+# exclusive", so a three-way entry over-restricts: it also forbids the two
+# extras that do not really conflict. Declare one entry per conflicting pair
+# and never fold two pairs into one entry.
 conflicts = [
+    [
+        { extra = "cohere" },
+        { extra = "qwen3-streaming" },
+    ],
+    [
+        { extra = "cohere" },
+        { extra = "qwen3-vllm" },
+    ],
     [
         { extra = "cpu" },
         { extra = "cu129" },
@@ -199,6 +242,18 @@ conflicts = [
         { extra = "qwen3-vllm-metal" },
     ],
     [
+        { extra = "mlx-qwen3-asr" },
+        { extra = "qwen3-streaming" },
+    ],
+    [
+        { extra = "mlx-qwen3-asr" },
+        { extra = "qwen3-vllm" },
+    ],
+    [
+        { extra = "mlx-qwen3-asr" },
+        { extra = "qwen3-vllm-metal" },
+    ],
+    [
         { extra = "nemotron-mlx-asr" },
         { extra = "qwen3-streaming" },
     ],
@@ -209,6 +264,18 @@ conflicts = [
     [
         { extra = "nemotron-mlx-asr" },
         { extra = "qwen3-vllm-metal" },
+    ],
+    [
+        { extra = "qwen3-streaming" },
+        { extra = "diarization-mlx-sortformer" },
+    ],
+    [
+        { extra = "qwen3-vllm" },
+        { extra = "diarization-mlx-sortformer" },
+    ],
+    [
+        { extra = "qwen3-vllm-metal" },
+        { extra = "diarization-mlx-sortformer" },
     ],
 ]
 

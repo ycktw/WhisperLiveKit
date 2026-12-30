@@ -86,8 +86,13 @@ curl http://localhost:8000/v1/audio/transcriptions -F file=@audio.wav
 # Works with the OpenAI Python SDK
 client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
 
-# Deepgram-compatible WebSocket
-# See docs/API.md for supported options and current SDK setup
+# Deepgram-compatible WebSocket, also used by Pipecat and LiveKit Agents
+# See docs/API.md for supported options and docs/integrations.md for agents
+
+# OpenAI Realtime transcription sessions (GA, beta and vLLM clients)
+ws://localhost:8000/v1/realtime
+
+# Wyoming speech-to-text for Home Assistant: wlk --wyoming-uri tcp://127.0.0.1:10300
 
 # Native WebSocket for real-time streaming
 ws://localhost:8000/asr
@@ -103,7 +108,10 @@ Per-session WebSocket query parameters:
 | `mode` | `?mode=diff` | incremental snapshot/diff protocol instead of resending the full state (experimental, for integrators building their own client, see `diff_protocol.py`); the bundled web UI uses `full` |
 | `token` | `?token=...` | API token when the server runs with `--api-token` (also accepted as an `Authorization: Bearer` header) |
 
-See [docs/API.md](docs/API.md) for the complete API reference.
+See [docs/API.md](docs/API.md) for the complete API reference, and
+[docs/integrations.md](docs/integrations.md) to use WhisperLiveKit as the
+speech-to-text stage of a Pipecat or LiveKit Agents voice agent.
+`wlk mcp` gives LLM agents (Claude Desktop, Claude Code, Cursor) local speech-to-text tools over MCP, see [docs/integrations.md](docs/integrations.md#mcp-server-for-llm-agents).
 For a native SwiftUI macOS client, see [macos/WhisperLiveKitMac](macos/WhisperLiveKitMac).
 
 > - See [here](whisperlivekit/whisper/tokenizer.py) for the list of all available languages.
@@ -118,6 +126,7 @@ For a native SwiftUI macOS client, see [macos/WhisperLiveKitMac](macos/WhisperLi
 | Feature | `uv sync` | `pip install -e` |
 |-----------|-------------|-------------|
 | **Apple Silicon MLX Whisper backend** | `uv sync --extra mlx-whisper` | `pip install -e ".[mlx-whisper]"` |
+| **Cohere Transcribe 2 / Nano** | `uv sync --extra cohere` | `pip install -e ".[cohere]"` |
 | **FunASR SenseVoiceSmall** | `uv sync --extra funasr` | `pip install -e ".[funasr]"` |
 | **Voxtral (MLX backend, Apple Silicon)** | `uv sync --extra voxtral-mlx` | `pip install -e ".[voxtral-mlx]"` |
 | **CPU PyTorch stack** | `uv sync --extra cpu` | `pip install -e ".[cpu]"` |
@@ -128,11 +137,12 @@ For a native SwiftUI macOS client, see [macos/WhisperLiveKitMac](macos/WhisperLi
 | **Qwen3-ASR vLLM (CUDA)** | `uv sync --extra qwen3-vllm` | `pip install -e ".[qwen3-vllm]"` |
 | **Qwen3-ASR streaming (HF, CUDA/MPS/CPU)** | `uv sync --extra qwen3-streaming` | `pip install -e ".[qwen3-streaming]"` |
 | **Qwen3-ASR vLLM Metal (Apple Silicon)** | Install vllm-metal with its official installer, activate `~/.venv-vllm-metal`, then `uv pip install -e ".[qwen3-vllm-metal]"` | Install vllm-metal with its official installer, activate `~/.venv-vllm-metal`, then `pip install -e ".[qwen3-vllm-metal]"` |
-| **Speaker diarization (Sortformer / NeMo 3)** | `uv sync --extra diarization-sortformer` | `pip install -e ".[diarization-sortformer]"` |
-| *[Not recommended]* Speaker diarization with Diart (Python 3.11 or 3.12) | `uv sync --extra diarization-diart` | `pip install -e ".[diarization-diart]"` |
-| **Canary-1b-v2 (NeMo, CUDA/CPU)** | `uv sync --extra canary` | `pip install -e ".[canary]"` |
+| **Speaker diarization (Sortformer / NeMo 3.1, Python 3.12+)** | `uv sync --extra diarization-sortformer` | `pip install -e ".[diarization-sortformer]"` |
+| **Speaker diarization (Sortformer / MLX, Apple Silicon, no NeMo)** | `uv sync --extra diarization-mlx-sortformer` | `pip install -e ".[diarization-mlx-sortformer]"` |
+| *[Deprecated]* Speaker diarization with Diart (Python 3.11 or 3.12) | `uv sync --extra diarization-diart` | `pip install -e ".[diarization-diart]"` |
+| **Canary-1b-v2 (NeMo 3.1, CUDA/CPU, Python 3.12+)** | `uv sync --extra canary` | `pip install -e ".[canary]"` |
 
-The Diart profile is limited to Python 3.11 and 3.12 because Diart 0.9.2 requires NumPy below 2. Use Sortformer for diarization on Python 3.13.
+The Diart backend is deprecated: it is limited to Python 3.11 and 3.12 because Diart 0.9.2 requires NumPy below 2, and selecting it emits a `FutureWarning`. Use Sortformer for diarization.
 
 Supported GPU profiles:
 
@@ -189,7 +199,20 @@ wlk --backend voxtral
 ```
 
 Voxtral uses its own streaming policy and does not use LocalAgreement or SimulStreaming.
-See [BENCHMARK.md](BENCHMARK.md) for performance numbers.
+See [benchmarks/README.md](benchmarks/README.md) for how to measure it on your hardware.
+
+### Cohere Transcribe 2
+
+Run the 2B model locally with the web interface, or transcribe a file with the 450M Nano model:
+
+```bash
+pip install -e ".[cohere]"
+wlk run cohere --language pl --pcm-input
+wlk transcribe --backend cohere --model nano --language pl recording.wav
+```
+
+Both models provide word timestamps and support automatic language detection with
+`--language auto`. See [Cohere backend setup](docs/backends.md#cohere-transcribe-2).
 
 ### FunASR / SenseVoiceSmall
 
@@ -317,9 +340,9 @@ Notes:
   Silicon, NeMo's current restore path uses CPU; this backend does not enable
   MPS device placement. NeMo is a heavy dependency (torch, Lightning, and
   friends).
-- Supports WhisperLiveKit's Python range, 3.11 through 3.13. The `canary` extra
-  intentionally selects `nemo-toolkit[asr]>=3.0,<4`, the NeMo line validated
-  with Canary timestamps and Python 3.13.
+- Requires Python 3.12 or 3.13. The `canary` extra selects
+  `nemo-toolkit[asr]>=3.1,<4`, and NeMo 3.1 does not support Python 3.11, where
+  the extra installs no NeMo.
 - Explicit `--language <code>` skips language detection entirely. Tune detection
   with `--canary-lid-min-sec` (minimum audio before detecting) and
   `--canary-lid-min-conf` (confidence threshold to lock in the detected language).
@@ -391,14 +414,14 @@ async def websocket_endpoint(websocket: WebSocket):
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `--model` | Whisper model size. List and recommandations [here](https://github.com/QuentinFuxa/WhisperLiveKit/blob/main/docs/default_and_custom_models.md) | `small` |
-| `--model-path` | Local .pt file/directory **or** Hugging Face repo ID containing the Whisper model. Overrides `--model`. Recommandations [here](https://github.com/QuentinFuxa/WhisperLiveKit/blob/main/docs/default_and_custom_models.md) | `None` |
+| `--model` | Whisper model size. List and recommendations [here](https://github.com/QuentinFuxa/WhisperLiveKit/blob/main/docs/default_and_custom_models.md) | `base` |
+| `--model-path` | Local .pt file/directory **or** Hugging Face repo ID containing the Whisper model. Overrides `--model`. Recommendations [here](https://github.com/QuentinFuxa/WhisperLiveKit/blob/main/docs/default_and_custom_models.md) | `None` |
 | `--language` | List [here](docs/supported_languages.md). If you use `auto`, the model attempts to detect the language automatically, but it tends to bias towards English. | `auto` |
 | `--target-language` | If sets, translates using [NLLW](https://github.com/QuentinFuxa/NoLanguageLeftWaiting). [200 languages available](docs/supported_languages.md). If you want to translate to english, you can also use `--direct-english-translation`. The STT model will try to directly output the translation. | `None` |
 | `--translation-backend` | `nllb` (in-process, CPU-friendly) or `alignatt`: streaming LLM translation through an [Alignatt4LLM](https://github.com/QuentinFuxa/Alignatt4LLM) sidecar, with attention-gated append-only commits. See [docs/translation-alignatt.md](docs/translation-alignatt.md). | `nllb` |
 | `--diarization` | Enable speaker identification | `False` |
 | `--backend-policy` | Streaming strategy: `1`/`simulstreaming` uses AlignAtt SimulStreaming, `2`/`localagreement` uses the LocalAgreement policy | `simulstreaming` |
-| `--backend` | ASR backend selector. `auto` picks MLX on macOS (if installed), otherwise Faster-Whisper, otherwise vanilla Whisper. Options: `mlx-whisper`, `faster-whisper`, `whisper`, `openai-api` (LocalAgreement only), `funasr` (SenseVoiceSmall, LocalAgreement only), `voxtral-mlx` (Apple Silicon), `voxtral` (HuggingFace), `qwen3-vllm`, `qwen3-vllm-metal` (Apple Silicon), `qwen3-streaming` (HuggingFace, CUDA/MPS/CPU), `canary` (NeMo, CUDA/CPU, LocalAgreement only) | `auto` |
+| `--backend` | ASR backend selector. `auto` picks MLX on macOS (if installed), otherwise Faster-Whisper, otherwise vanilla Whisper. Options: `mlx-whisper`, `faster-whisper`, `whisper`, `openai-api` (LocalAgreement only), `funasr` (SenseVoiceSmall, LocalAgreement only), `cohere` (Transcribe 2, LocalAgreement), `voxtral-mlx` (Apple Silicon), `voxtral` (HuggingFace), `qwen3-vllm`, `qwen3-vllm-metal` (Apple Silicon), `qwen3-streaming` (HuggingFace, CUDA/MPS/CPU), `canary` (NeMo, CUDA/CPU, LocalAgreement only) | `auto` |
 | `--pause-segmentation-seconds` | Create a stable transcript boundary when a VAD pause is longer than this many seconds. Use `0` to disable pause-based segmentation. | `5.0` |
 | `--asr-coalesce-min-s` | Defer an ASR call until this much new audio has accrued. Trades update cadence for fewer encoder passes; use `0` to disable. | `0` |
 | `--no-vac` | Disable Voice Activity Controller. NOT ADVISED | `False` |
@@ -420,8 +443,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
 | Diarization options | Description | Default |
 |-----------|-------------|---------|
-| `--diarization-backend` |  `diart` or `sortformer` | `sortformer` |
-| `--sortformer-model-path` | Path to a local Sortformer `.nemo` file, a directory containing exactly one `.nemo` file, or a NeMo/Hugging Face model ID. | `None` |
+| `--diarization-backend` |  `sortformer`, `mlx-sortformer` (Apple Silicon) or `diart` (deprecated) | `sortformer` |
+| `--sortformer-model-path` | Path to a local Sortformer `.nemo` file, a directory containing exactly one `.nemo` file, or a NeMo/Hugging Face model ID. With `mlx-sortformer`: a local MLX model directory or Hugging Face repo. | `None` |
 | `--sortformer-max-speakers` | Declare a known upper bound from 1 to 4 for a Sortformer session. The first N speaker channels are retained in arrival order. | all checkpoint channels (4 for the default model) |
 | `--disable-punctuation-split` | [NOT FUNCTIONAL IN 0.2.15 / 0.2.16] Disable punctuation based splits. See #214 | `False` |
 | `--segmentation-model` | Hugging Face model ID for Diart segmentation model. [Available models](https://github.com/juanmc2005/diart/tree/main?tab=readme-ov-file#pre-trained-models) | `pyannote/segmentation-3.0` |
@@ -435,6 +458,24 @@ full checkpoint output. Sortformer produces independent activity probabilities,
 including overlapping activity, but WhisperLiveKit currently resolves each
 diarization frame and ASR token to one speaker. This option does not add
 simultaneous-speaker output.
+
+The default checkpoint is `nvidia/diar_streaming_sortformer_4spk-v2` (CC-BY-4.0).
+`--sortformer-model-path nvidia/diar_streaming_sortformer_4spk-v2.1` selects the
+newer checkpoint, which loads with the same NeMo install but is distributed
+under the [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
+The two have not been compared on WhisperLiveKit's streaming configuration.
+
+`--diarization-backend mlx-sortformer` runs the same streaming Sortformer
+through [mlx-audio](https://github.com/Blaizzy/mlx-audio) on Apple Silicon,
+without NeMo. Its default model,
+[`mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16`](https://huggingface.co/mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16),
+is a conversion of `nvidia/diar_streaming_sortformer_4spk-v2.1`. Its model card
+declares no license of its own; the upstream v2.1 weights are distributed under
+the NVIDIA Open Model License linked above. The extra uses the same mlx-audio
+range as `nemotron-mlx-asr`, so both install together, and has the same
+conflicts (`qwen3-streaming`, `qwen3-vllm` and `qwen3-vllm-metal`). It also
+installs alongside `mlx-qwen3-asr` and the NeMo extras.
+`--sortformer-max-speakers` applies the same arrival-order cap.
 
 | Canary backend options (only used with `--backend canary`) | Description | Default |
 |-----------|-------------|---------|

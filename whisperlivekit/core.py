@@ -3,6 +3,7 @@ import threading
 from argparse import Namespace
 from dataclasses import asdict
 
+from whisperlivekit.asr_capabilities import canonical_backend
 from whisperlivekit.config import WhisperLiveKitConfig
 from whisperlivekit.local_agreement.online_asr import OnlineASRProcessor
 from whisperlivekit.local_agreement.whisper_online import backend_factory
@@ -23,6 +24,7 @@ _NLLW_LANGUAGE_ALIASES = {
     "zh-hant": "zh-TW",
     "zh-hk": "zh-TW",
     "cmn-hant": "zh-TW",
+    "no": "nb",
 }
 
 
@@ -33,6 +35,23 @@ def _nllw_language_code(language):
     normalized = str(language).strip()
     lookup_key = normalized.replace("_", "-").lower()
     return _NLLW_LANGUAGE_ALIASES.get(lookup_key, normalized)
+
+
+def _nllw_translation_session(translation_model, source_language, target_language):
+    """Build an NLLW session and declare the draft capability it omits itself.
+
+    ``nllw.OnlineTranslation.process()`` returns the stable translation beside a
+    buffered one, and that buffer is TARGET text (the decoder's uncommitted
+    tail), so the session may publish it as a provisional draft. The pinned
+    nllw (0.1.6) sets no ``provides_drafts``, so the declaration belongs here,
+    where every NLLW session is constructed, rather than in the caption loop.
+    Do not copy it to a backend whose buffer holds untranslated source.
+    """
+    from nllw import OnlineTranslation
+
+    session = OnlineTranslation(translation_model, [source_language], [target_language])
+    session.provides_drafts = True
+    return session
 
 
 class TranscriptionEngine:
@@ -168,6 +187,10 @@ class TranscriptionEngine:
                     **transcription_common_params, **qwen3_streaming_params
                 )
                 logger.info("Using Qwen3-ASR streaming (HF Transformers) backend")
+            elif config.backend == "mlx-qwen3-asr":
+                from whisperlivekit.asr_mlx_qwen3 import MlxQwen3ASR
+                self.tokenizer = None
+                self.asr = MlxQwen3ASR(config)
             elif config.backend == "qwen3-vllm":
                 from whisperlivekit.qwen3_vllm_asr import Qwen3VLLMASR
                 self.tokenizer = None
@@ -191,16 +214,35 @@ class TranscriptionEngine:
                 self.tokenizer = None
                 self.asr = VoxtralMLXASR(**transcription_common_params)
                 logger.info("Using Voxtral MLX native backend")
-            elif config.backend == "nemotron-mlx-asr":
-                from whisperlivekit.asr_nemotron_mlx import NemotronMLXASR
+            elif config.backend == "mlx-audio-asr":
+                from whisperlivekit.asr_mlx_audio import MlxAudioASR
+                from whisperlivekit.local_agreement.whisper_online import create_tokenizer
+                from whisperlivekit.warmup import warmup_asr
+
                 self.tokenizer = None
-                nemotron_mlx_params = {
-                    "nemotron_mlx_asr_model": config.nemotron_mlx_asr_model,
-                    "nemotron_mlx_asr_att_context": config.nemotron_mlx_asr_att_context,
-                    "lan": config.lan,
-                }
-                self.asr = NemotronMLXASR(**nemotron_mlx_params)
-                logger.info("Using Nemotron MLX ASR transducer backend")
+                asr = MlxAudioASR(
+                    lan=config.lan,
+                    model_id=config.asr_model,
+                    att_context=config.nemotron_mlx_asr_att_context,
+                )
+                if asr.capabilities.requires_local_agreement:
+                    # A window commit is committed by LocalAgreement, which reads
+                    # these knobs off the shared model the way every other
+                    # LocalAgreement backend does.
+                    self.tokenizer = (
+                        create_tokenizer(config.lan)
+                        if config.buffer_trimming == "sentence" else None
+                    )
+                    asr.confidence_validation = config.confidence_validation
+                    asr.tokenizer = self.tokenizer
+                    asr.buffer_trimming = config.buffer_trimming
+                    asr.buffer_trimming_sec = config.buffer_trimming_sec
+                    warmup_asr(asr, config.warmup_file)
+                self.asr = asr
+                logger.info(
+                    "Using mlx-audio backend: %s (%s)",
+                    asr.profile.name, asr.capabilities.describe(),
+                )
             elif config.backend == "voxtral":
                 from whisperlivekit.voxtral_hf_streaming import VoxtralHFStreamingASR
                 self.tokenizer = None
@@ -299,6 +341,9 @@ class TranscriptionEngine:
             elif config.diarization_backend == "sortformer":
                 from whisperlivekit.diarization.sortformer_backend import SortformerDiarization
                 self.diarization_model = SortformerDiarization(model_path=config.sortformer_model_path)
+            elif config.diarization_backend == "mlx-sortformer":
+                from whisperlivekit.diarization.sortformer_mlx_backend import SortformerMLXDiarization
+                self.diarization_model = SortformerMLXDiarization(model_path=config.sortformer_model_path)
 
         self.translation_model = None
         if config.target_language:
@@ -434,7 +479,7 @@ def online_factory(args, asr, language=None, context=None):
         validate_session_context,
     )
 
-    backend = getattr(args, 'backend', None)
+    backend = canonical_backend(getattr(args, 'backend', None))
     context = validate_session_context(args, asr, context)
     # Canary carries its own per-session wrapper (CanarySessionASR with auto-detect),
     # so it returns here before the generic SessionASRProxy wrap to avoid double-wrapping.
@@ -455,6 +500,12 @@ def online_factory(args, asr, language=None, context=None):
     # SimulStreaming, the proxy also exposes an isolated cfg copy consumed by
     # SimulStreamingOnlineProcessor at construction time.
     if language is not None or context is not None:
+        if backend == "cohere" and language is not None:
+            from whisperlivekit.config import validate_cohere_language
+
+            validate_cohere_language(language)
+            if language == "auto" and asr.buffer_trimming == "sentence":
+                raise ValueError("Cohere Transcribe 2 sentence trimming requires an explicit language.")
         if getattr(args, "backend", None) == "funasr":
             from whisperlivekit.config import FUNASR_LANGUAGES
 
@@ -469,10 +520,17 @@ def online_factory(args, asr, language=None, context=None):
             context=context,
             simulstreaming=isinstance(asr, SimulStreamingASR),
         )
+        if backend == "cohere" and asr.buffer_trimming == "sentence" and language != args.lan:
+            from whisperlivekit.local_agreement.whisper_online import create_tokenizer
+
+            asr.tokenizer = create_tokenizer(language)
 
     if backend == "qwen3-streaming":
         from whisperlivekit.qwen3_streaming import Qwen3StreamingOnlineProcessor
         return _ASRTokenNormalizer(Qwen3StreamingOnlineProcessor(asr))
+    if backend == "mlx-qwen3-asr":
+        from whisperlivekit.asr_mlx_qwen3 import MlxQwen3AsrOnlineProcessor
+        return MlxQwen3AsrOnlineProcessor(asr)
     if backend == "qwen3-vllm":
         from whisperlivekit.qwen3_vllm_asr import (
             Qwen3VLLMCausalOnlineProcessor,
@@ -489,9 +547,15 @@ def online_factory(args, asr, language=None, context=None):
         if getattr(asr, "audio_backend", "standard") == "causal":
             return _ASRTokenNormalizer(Qwen3VLLMMetalCausalOnlineProcessor(asr))
         return _ASRTokenNormalizer(Qwen3VLLMMetalOnlineProcessor(asr))
-    if backend == "nemotron-mlx-asr":
-        from whisperlivekit.asr_nemotron_mlx import NemotronMLXOnlineProcessor
-        return NemotronMLXOnlineProcessor(asr)
+    if backend == "mlx-audio-asr":
+        from whisperlivekit.asr_capabilities import COMMIT_TOKEN
+        from whisperlivekit.asr_mlx_audio import MlxAudioRnnOnlineProcessor
+
+        # The declaration, not the name, says what a commit is: a mid-stream
+        # symbol stream is the RNNT loop's, a window belongs to LocalAgreement
+        # (the generic path at the end of this factory).
+        if asr.capabilities.commit_shape == COMMIT_TOKEN:
+            return MlxAudioRnnOnlineProcessor(asr)
     if backend == "voxtral-mlx":
         from whisperlivekit.voxtral_mlx_asr import VoxtralMLXOnlineProcessor
         return VoxtralMLXOnlineProcessor(asr)
@@ -525,6 +589,12 @@ def online_diarization_factory(args, diarization_backend):
             shared_model=diarization_backend,
             max_speakers=getattr(args, "sortformer_max_speakers", None),
         )
+    elif args.diarization_backend == "mlx-sortformer":
+        from whisperlivekit.diarization.sortformer_mlx_backend import SortformerMLXDiarizationOnline
+        online = SortformerMLXDiarizationOnline(
+            shared_model=diarization_backend,
+            max_speakers=getattr(args, "sortformer_max_speakers", None),
+        )
     else:
         raise ValueError(f"Unknown diarization backend: {args.diarization_backend}")
     return online
@@ -541,7 +611,6 @@ def online_translation_factory(args, translation_model):
     #should be at speaker level in the future:
     #one shared nllb model for all speaker
     #one tokenizer per speaker/language
-    from nllw import OnlineTranslation
     source_language = _nllw_language_code(args.lan)
     target_language = _nllw_language_code(args.target_language)
-    return OnlineTranslation(translation_model, [source_language], [target_language])
+    return _nllw_translation_session(translation_model, source_language, target_language)

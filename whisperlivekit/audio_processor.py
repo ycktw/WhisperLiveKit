@@ -9,6 +9,7 @@ from typing import Any, AsyncGenerator, List, Optional, Union
 import numpy as np
 
 from whisperlivekit.audio_input import AudioInput
+from whisperlivekit.caption_events import EventLog, EventSink, EventTap
 from whisperlivekit.config import validate_pause_segmentation_seconds
 from whisperlivekit.core import (
     TranscriptionEngine,
@@ -29,11 +30,13 @@ from whisperlivekit.timed_objects import (
     ASRToken,
     AudioStreamEvent,
     ChangeSpeaker,
+    FlushRequest,
     FrontData,
     HypothesisTail,
     Silence,
     State,
     Transcript,
+    is_spaceless_language,
 )
 from whisperlivekit.tokens_alignment import TokensAlignment, resolve_retention_seconds
 from whisperlivekit.translation_processor import close_translation, run_translation
@@ -68,11 +71,36 @@ def should_defer_inference(deferred_s: float, chunk_s: float, min_s: float) -> b
         return False
     return deferred_s + chunk_s < min_s
 
+
+class _FanOutSink:
+    """Deliver each caption event to both stream consumers.
+
+    ``EventTap`` carries one sink. Two independent consumers can want the same
+    stream — the display model a caller handed in (renders captions) and the
+    optional ``--event-log`` JSONL recording (a replay artifact) — so this
+    forwards every event to each of them. With one consumer, or none, the tap
+    holds the sink (or nothing) directly and this is never constructed.
+    """
+
+    def __init__(self, sinks: List[EventSink]) -> None:
+        self._sinks = list(sinks)
+
+    def emit(self, event: Any) -> None:
+        for sink in self._sinks:
+            sink.emit(event)
+
+
 class AudioProcessor:
     """
     Processes audio streams for transcription and diarization.
     Handles audio processing, state management, and result formatting.
     """
+
+    # A hand-built instance (object.__new__, bypassing __init__) must not raise on
+    # the emission path: this default has no sink, so EventTap.active is False and
+    # every guarded emission site skips. __init__ replaces it with the session's
+    # real tap.
+    event_tap: EventTap = EventTap()
 
     def __init__(self, **kwargs: Any) -> None:
         """Initialize the audio processor with configuration, models, and state."""
@@ -89,6 +117,11 @@ class AudioProcessor:
         # "diff" clients keep their own copy and allow bounded server memory.
         session_mode = kwargs.pop('mode', 'full')
         session_target_language = kwargs.pop('target_language', None)
+        # The display model is a consumer of the caption event stream: a caller
+        # that wants to render captions passes its own CaptionDisplay here and
+        # the event tap feeds it (see the tap construction below). No consumer,
+        # no display state.
+        session_caption_display = kwargs.pop('caption_display', None)
 
         if 'transcription_engine' in kwargs and isinstance(kwargs['transcription_engine'], TranscriptionEngine):
             models = kwargs['transcription_engine']
@@ -205,6 +238,8 @@ class AudioProcessor:
                 )
             else:
                 self.translation = online_translation_factory(self.args, models.translation_model)
+            if is_spaceless_language(session_target_language or self.args.target_language):
+                self.tokens_alignment.translation_sep = ""
         elif session_target_language:
             logger.warning(
                 "Session requested target_language=%r but the server was started "
@@ -218,6 +253,30 @@ class AudioProcessor:
         # not flicker while the partial text evolves.
         self.translate_on_complete: bool = bool(getattr(self.args, "translate_on_complete", False))
         self._pending_translation_tokens: List[ASRToken] = []
+
+        # Caption event tap: emits the standardized caption event stream
+        # (transcription/translation provisional+final) alongside the FrontData
+        # snapshot path. The web UI is untouched. The tap is inert unless a
+        # sink consumes the stream: the display model the caller handed in
+        # (``caption_display=``) renders captions from it, and --event-log
+        # records it to JSONL for replay. With neither, the tap is a no-op and
+        # no display state is allocated.
+        self.caption_display: Optional[Any] = session_caption_display
+        _event_log_path = getattr(self.args, "event_log", None)
+        self._event_log: Optional[EventLog] = EventLog(_event_log_path) if _event_log_path else None
+        _event_sinks: List[EventSink] = [
+            sink for sink in (self.caption_display, self._event_log) if sink is not None
+        ]
+        if not _event_sinks:
+            _sink: Optional[EventSink] = None
+        elif len(_event_sinks) == 1:
+            _sink = _event_sinks[0]
+        else:
+            _sink = _FanOutSink(_event_sinks)
+        self.event_tap = EventTap(sink=_sink)
+        # dedupe state: emit ASR provisional only when the tail text changes
+        # (MT-provisional dedupe lives in the translation loop)
+        self._last_asr_prov: str = ""
 
         # Silent-backend watchdog: flips once the ASR has produced anything.
         self._any_asr_output: bool = False
@@ -254,6 +313,7 @@ class AudioProcessor:
         self,
         kind: str,
         timestamp: float,
+        ref: Optional[int] = None,
     ) -> None:
         """Publish only after results_formatter yields the matching state."""
         pending_queue = getattr(self, "_stream_events_after_snapshot", None)
@@ -262,7 +322,7 @@ class AudioProcessor:
         acknowledged = asyncio.get_running_loop().create_future()
         await pending_queue.put(
             (
-                AudioStreamEvent(kind=kind, timestamp=float(timestamp)),
+                AudioStreamEvent(kind=kind, timestamp=float(timestamp), ref=ref),
                 acknowledged,
             )
         )
@@ -597,6 +657,13 @@ class AudioProcessor:
                     )
             if final_tokens:
                 logger.info(f"Finish flushed {len(final_tokens)} tokens")
+                # caption events: the terminal flush commits the remaining tail
+                if self.event_tap.active:
+                    self.event_tap.transcription_final(
+                        final_tokens[-1].end or end_time,
+                        self.sep.join(t.text for t in final_tokens),
+                    )
+                self._last_asr_prov = ""
                 # Synthetic buffer recovery did not come from a counted backend
                 # call, but it still creates output tokens exposed to consumers.
                 self.metrics.n_tokens_produced += synthetic_token_count
@@ -619,6 +686,7 @@ class AudioProcessor:
 
         coalesce_min_s = resolve_coalesce_min_s(getattr(self.args, "asr_coalesce_min_s", 0.0))
         deferred_audio_s = 0.0
+        audio_since_boundary = False
 
         while True:
             try:
@@ -637,6 +705,14 @@ class AudioProcessor:
                     _buffer_transcript = self.transcription.get_buffer()
                     async with self.lock:
                         self.state.buffer_transcription = _buffer_transcript
+                    _prov = (_buffer_transcript.text or "").strip()
+                    if _prov and _prov != self._last_asr_prov:
+                        self._last_asr_prov = _prov
+                        if self.event_tap.active:
+                            self.event_tap.transcription_provisional(
+                                _buffer_transcript.end if _buffer_transcript.end is not None else self.state.end_buffer,
+                                _prov,
+                            )
                     continue
 
                 if item is SENTINEL:
@@ -679,11 +755,14 @@ class AudioProcessor:
                             silence_processed_upto,
                         )
                         asr_processing_logs += " + Silence starting"
+                        audio_since_boundary = False
                     if item.has_ended:
                         asr_processing_logs += f" + Silence of = {item.duration:.2f}s"
                         cumulative_pcm_duration_stream_time += item.duration
                         current_audio_processed_upto = cumulative_pcm_duration_stream_time
-                        self.transcription.end_silence(item.duration, self.state.tokens[-1].end if self.state.tokens else 0)
+                        # The pause began at the current stream position. The last word
+                        # usually ends before it.
+                        self.transcription.end_silence(item.duration, stream_time_end_of_current_pcm)
                         if self._is_pause_segmentation_boundary(item):
                             segmentation_silence = item
                     if self.state.tokens:
@@ -704,8 +783,29 @@ class AudioProcessor:
                         speaker_processed_upto,
                     )
                     asr_processing_logs += f" + Speaker {item.speaker}"
+                    audio_since_boundary = False
+                elif isinstance(item, FlushRequest):
+                    # A pause may already have flushed this utterance; calling the
+                    # backend again would only repeat that boundary.
+                    if audio_since_boundary or self.transcription.get_buffer().text.strip():
+                        flush = (
+                            getattr(self.transcription, "flush_utterance", None)
+                            or self.transcription.start_silence
+                        )
+                        flushed, flush_processed_upto = (
+                            await self._run_counted_transcription_call(flush)
+                        )
+                        new_tokens = new_tokens + (flushed or [])
+                        current_audio_processed_upto = max(
+                            current_audio_processed_upto,
+                            flush_processed_upto,
+                        )
+                    audio_since_boundary = False
+                    asr_processing_logs += " + Flush requested"
+                    logger.info(asr_processing_logs)
                 elif isinstance(item, np.ndarray):
                     pcm_array = item
+                    audio_since_boundary = True
                     logger.info(asr_processing_logs)
                     cumulative_pcm_duration_stream_time += len(pcm_array) / self.sample_rate
                     stream_time_end_of_current_pcm = cumulative_pcm_duration_stream_time
@@ -766,12 +866,38 @@ class AudioProcessor:
                 else:
                     self._warn_if_backend_silent(cumulative_pcm_duration_stream_time)
 
+                # caption events: committed tokens (final) + rolling tail (provisional)
+                if new_tokens:
+                    if self.event_tap.active:
+                        self.event_tap.transcription_final(
+                            new_tokens[-1].end or current_audio_processed_upto,
+                            self.sep.join(t.text for t in new_tokens),
+                        )
+                    # The final consumed the tail the previous provisional
+                    # described, so the next provisional is a new event even
+                    # when its text repeats the pre-final one.
+                    self._last_asr_prov = ""
+                prov_text = (_buffer_transcript.text or "").strip()
+                if prov_text and prov_text != self._last_asr_prov:
+                    self._last_asr_prov = prov_text
+                    if self.event_tap.active:
+                        self.event_tap.transcription_provisional(
+                            _buffer_transcript.end if _buffer_transcript.end is not None else current_audio_processed_upto,
+                            prov_text,
+                        )
+
                 await self._queue_tokens_for_translation(new_tokens)
                 await self._queue_hypothesis_tail_for_translation(_buffer_transcript)
                 if isinstance(item, Silence) and item.is_starting:
                     await self._emit_stream_event_after_snapshot(
                         "silence_transcription_ready",
                         item.start or 0.0,
+                    )
+                if isinstance(item, FlushRequest):
+                    await self._emit_stream_event_after_snapshot(
+                        "flush_complete",
+                        current_audio_processed_upto,
+                        ref=item.ref,
                     )
                 if isinstance(item, Silence) and self.translation_queue:
                     # The silence-start ASR call can commit the final words of
@@ -851,12 +977,21 @@ class AudioProcessor:
         if has_buffer:
             try:
                 await self._drain_diarization_buffer()
+                # Backends with a flush() also diarize the final partial chunk.
+                flush = getattr(self.diarization, "flush", None)
+                if flush is not None:
+                    await self._update_diarization_state(await flush())
             except Exception as e:
                 self._fail_processing(e, stage="Diarization")
         logger.info("Diarization processor task finished.")
 
     async def translation_processor(self) -> None:
-        await run_translation(self.translation_queue, self.translation, self.state, self.lock)
+        # Only a consuming sink turns the caption stream on; with no sink an
+        # inert tap is passed on as no tap, so the loop skips the event block.
+        await run_translation(
+            self.translation_queue, self.translation, self.state, self.lock,
+            self.event_tap if self.event_tap.active else None,
+        )
 
     async def results_formatter(self) -> AsyncGenerator[FrontData, None]:
         """Format processing results for output."""
@@ -1027,6 +1162,10 @@ class AudioProcessor:
             await asyncio.gather(*created_tasks, return_exceptions=True)
         logger.info("All processing tasks cancelled or finished.")
 
+        # The producers have stopped, so the event log can be closed here.
+        if self._event_log is not None:
+            self._event_log.close()
+
         if not self.is_pcm_input and self.ffmpeg_manager:
             try:
                 await self.ffmpeg_manager.stop()
@@ -1088,6 +1227,27 @@ class AudioProcessor:
             if getattr(self, "processing_error", None):
                 raise RuntimeError(self.processing_error) from None
             raise
+
+    async def request_flush(self, ref: Optional[int] = None) -> bool:
+        """Commit the pending ASR hypothesis without ending the session.
+
+        Queued PCM is processed first. Encoded input may still be pending
+        in the decoder when the request is queued. A ``flush_complete``
+        stream event carrying ``ref`` follows the snapshot that holds the
+        flushed words. Returns False when there is nothing to flush into.
+        """
+        if self.is_stopping or not self.transcription_queue:
+            return False
+        if self.audio_input.decoder is None:
+            # Raw PCM shorter than one chunk is still waiting in the input buffer.
+            await self.audio_input.drain(final=True)
+        try:
+            await self.transcription_queue.put(FlushRequest(ref=ref))
+        except PipelineClosed:
+            if getattr(self, "processing_error", None):
+                raise RuntimeError(self.processing_error) from None
+            raise
+        return True
 
     async def handle_pcm_data(self) -> None:
         await self.audio_input.drain()

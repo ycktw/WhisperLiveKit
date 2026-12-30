@@ -3,19 +3,18 @@
 import logging
 from typing import Dict, List, Optional, Set
 
+from whisperlivekit.asr_capabilities import MLX_AUDIO_BACKEND, canonical_backend
+from whisperlivekit.backend_support import QWEN_LANGUAGES
+from whisperlivekit.config import COHERE_LANGUAGES, WhisperLiveKitConfig
+
 logger = logging.getLogger(__name__)
 
-# https://huggingface.co/Qwen/Qwen3-ASR-1.7B#released-models-description-and-download
-_QWEN_LANGUAGES = {
-    "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru",
-    "th", "vi", "ja", "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs",
-    "fil", "fa", "el", "hu", "mk", "ro",
-}
 
 # Language support per backend.
 # None means all Whisper-supported languages.
 # A set means only those languages are supported.
 BACKEND_LANGUAGES: Dict[str, Optional[Set[str]]] = {
+    "mlx-qwen3-asr": QWEN_LANGUAGES,
     "nemotron-mlx-asr": {"en", "fr", "zh", "de", "es", "it", "ja", "ko", "pt"},
     "whisper": None,
     "faster-whisper": None,
@@ -27,18 +26,30 @@ BACKEND_LANGUAGES: Dict[str, Optional[Set[str]]] = {
     # The qwen3 combos declare their own language restriction (the causal
     # tower is English-only, the windowed tower is multilingual).
     "funasr": {"zh", "yue", "en", "ja", "ko"},
+    "cohere": set(COHERE_LANGUAGES),
 }
 
 
-def backend_supports_language(backend: str, language: str) -> bool:
+def backend_supports_language(backend: str, language: str, engine_kwargs: Optional[dict] = None) -> bool:
     """Check if a backend supports a given language code."""
+    if canonical_backend(backend) == MLX_AUDIO_BACKEND:
+        from whisperlivekit.asr_mlx_audio import COHERE_PROFILE, NEMOTRON_PROFILE, profile_for
+
+        config = WhisperLiveKitConfig(backend=backend, **(engine_kwargs or {}))
+        profile = profile_for(config.asr_model)
+        if profile is COHERE_PROFILE:
+            return language in COHERE_LANGUAGES
+        if profile is not NEMOTRON_PROFILE:
+            # Generic mlx-audio models handle the language prompt themselves.
+            return True
+        backend = "nemotron-mlx-asr"
     if backend == "canary":
         from whisperlivekit.canary_backend import CANARY_LANGS
         return language in CANARY_LANGS
     if backend in ("qwen3-streaming", "qwen3-vllm", "qwen3-vllm-metal"):
         # This CLI uses the default windowed/standard tower, not the
         # English-only experimental causal tower. Use its published inventory.
-        return language in _QWEN_LANGUAGES
+        return language in QWEN_LANGUAGES
     if backend not in BACKEND_LANGUAGES:
         raise ValueError(f"Unknown benchmark backend: {backend}")
     langs = BACKEND_LANGUAGES[backend]

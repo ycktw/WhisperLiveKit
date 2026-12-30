@@ -1,12 +1,90 @@
 """Typed configuration for the WhisperLiveKit pipeline."""
 import logging
 import math
+import warnings
 from dataclasses import dataclass, field, fields
 from typing import Optional
+
+from whisperlivekit.asr_capabilities import (
+    MLX_AUDIO_BACKEND,
+    MLX_AUDIO_BACKEND_ALIASES,
+    declared_capabilities,
+)
 
 logger = logging.getLogger(__name__)
 
 FUNASR_LANGUAGES = frozenset({"auto", "zh", "yue", "en", "ja", "ko"})
+COHERE_LANGUAGES = frozenset({"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"})
+COHERE_MODELS = {
+    "base": "CohereLabs/cohere-transcribe-2.0",
+    "nano": "CohereLabs/cohere-transcribe-2.0-nano",
+}
+COHERE_FILES = ["*.json", "*.jinja", "model*.safetensors", "alignment_tokenizer/*"]
+
+
+def _resolve_mlx_audio_selection(backend, asr_model, legacy_models):
+    """Map a legacy mlx-audio backend name (and its model flag) onto the one backend.
+
+    ``backend`` becomes ``mlx-audio-asr`` and ``asr_model`` names the model, so
+    everything downstream reads one backend name and one model field.
+    ``legacy_models`` maps each alias's own config field to its value; an explicit
+    ``asr_model`` wins, and a disagreement is reported rather than silently
+    dropping one of them.
+    """
+    from whisperlivekit.asr_mlx_audio import DEFAULT_MLX_AUDIO_MODEL
+
+    if backend == MLX_AUDIO_BACKEND:
+        return backend, asr_model or DEFAULT_MLX_AUDIO_MODEL
+    if backend not in MLX_AUDIO_BACKEND_ALIASES:
+        return backend, asr_model
+    model_field = MLX_AUDIO_BACKEND_ALIASES[backend]
+    legacy_model = legacy_models.get(model_field)
+    if asr_model and legacy_model and asr_model != legacy_model:
+        raise ValueError(
+            f"asr_model {asr_model!r} and {model_field} {legacy_model!r} name "
+            f"different models; {backend} takes one."
+        )
+    resolved = asr_model or legacy_model
+    if not resolved:
+        raise ValueError(f"{backend} is an alias for {MLX_AUDIO_BACKEND}; pass asr_model.")
+    logger.debug("%s is an alias for %s, model %s", backend, MLX_AUDIO_BACKEND, resolved)
+    return MLX_AUDIO_BACKEND, resolved
+
+
+# The ASR backends ``TranscriptionEngine`` can select. SimulStreaming loads Whisper
+# for a name it does not know, so every CLI takes its choices from here and
+# ``WhisperLiveKitConfig`` rejects any other name.
+ASR_BACKENDS = (
+    "auto",
+    "mlx-whisper",
+    "faster-whisper",
+    "whisper",
+    "openai-api",
+    "funasr",
+    "cohere",
+    "voxtral",
+    "voxtral-mlx",
+    MLX_AUDIO_BACKEND,
+    *MLX_AUDIO_BACKEND_ALIASES,
+    "qwen3-vllm",
+    "qwen3-vllm-metal",
+    "qwen3-streaming",
+    "mlx-qwen3-asr",
+    "canary",
+)
+
+# The MT backends ``TranscriptionEngine`` routes to a path of their own: alignatt
+# over its sidecar, mlx-llm-mt and its hunyuan-mlx alias in process, nllb in
+# process through nllw. Any other name falls through to the nllb branch, so it is
+# not a second spelling for it: neither CLI accepts one, and
+# ``WhisperLiveKitConfig`` rejects one on every path that reaches it.
+TRANSLATION_BACKENDS = ("nllb", "alignatt", "mlx-llm-mt", "hunyuan-mlx")
+
+
+def validate_cohere_language(language: str) -> None:
+    """Validate a server or session language for Cohere Transcribe 2."""
+    if language != "auto" and language not in COHERE_LANGUAGES:
+        raise ValueError(f"Cohere Transcribe 2 supports only: auto, {', '.join(sorted(COHERE_LANGUAGES))}.")
 
 
 def validate_pause_segmentation_seconds(value: float) -> float:
@@ -46,6 +124,9 @@ class WhisperLiveKitConfig:
     port: int = 8000
     # None = no auth; WLK_API_TOKEN env var applies when unset.
     api_token: Optional[str] = None
+    # Optional JSONL path: records the caption event stream, one line per
+    # event, tagged with the writing session's id (see docs/configuration.md).
+    event_log: Optional[str] = None
     translate_on_complete: bool = False
     diarization: bool = False
     punctuation_split: bool = False
@@ -64,6 +145,13 @@ class WhisperLiveKitConfig:
     mlx_llm_mt_simul_mass_threshold: float = 0.5
     mlx_llm_mt_simul_soft_max_s: float = 4.0
     mlx_llm_mt_simul_hard_max_s: float = 20.0
+
+    # mlx-qwen3-asr backend (pure-MLX qwen3-asr; coexists with mlx-lm on transformers 5.x)
+    mlx_qwen3_asr_model: str = "Qwen/Qwen3-ASR-0.6B"
+    mlx_qwen3_asr_context: str = ""  # hotword bias (space-separated terms)
+    mlx_qwen3_asr_chunk_sec: float = 2.0
+    mlx_qwen3_asr_max_context_sec: float = 30.0
+    mlx_qwen3_asr_finalization_mode: str = "accuracy"
     alignatt_preset: Optional[str] = None
     # quality | balanced | low; see docs/translation-alignatt.md
     alignatt_latency: str = "balanced"
@@ -194,20 +282,55 @@ class WhisperLiveKitConfig:
     sortformer_max_speakers: Optional[int] = None
     # Shared by the streaming WebSocket routes within one application/worker.
     max_concurrent_sessions: int = 64
-    # Native /asr receive timeout in seconds; 0 disables. Deepgram keeps its
+    # Native /asr and Wyoming receive timeout in seconds; 0 disables. Deepgram keeps its
     # protocol-specific 30-second timeout and KeepAlive messages.
     session_idle_timeout: float = 60.0
     # Nemotron MLX ASR backend (FastConformer-RNNT transducer via mlx-audio)
     nemotron_mlx_asr_model: str = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
     nemotron_mlx_asr_att_context: list = field(default_factory=lambda: [56, 6])
+    # Cohere Transcribe 2 backend (encoder-decoder via mlx-audio; word timestamps)
+    cohere_mlx_model: str = "mlx-community/cohere-transcribe-2.0-nano-8bit"
+    # tcp://HOST:PORT for the Wyoming speech-to-text listener; None disables it.
+    wyoming_uri: Optional[str] = None
+    # Share of max_concurrent_sessions one peer address may hold; 0 disables.
+    max_sessions_per_client: int = 0
+    # The mlx-audio speech model id (HuggingFace repo or local path). One
+    # backend, ``mlx-audio-asr``, serves every family mlx-audio loads; the
+    # model's profile says how it streams (see ``asr_mlx_audio``).
+    asr_model: str = ""
 
     def __post_init__(self):
+        self.backend = self.backend or "auto"
+        if self.backend not in ASR_BACKENDS:
+            raise ValueError(
+                f"backend {self.backend!r} is not one of: {', '.join(ASR_BACKENDS)}."
+            )
+        self.backend, self.asr_model = _resolve_mlx_audio_selection(
+            self.backend, self.asr_model,
+            {
+                field_name: getattr(self, field_name)
+                for field_name in MLX_AUDIO_BACKEND_ALIASES.values()
+            },
+        )
+        if self.translation_backend not in TRANSLATION_BACKENDS:
+            accepted = ", ".join(TRANSLATION_BACKENDS)
+            raise ValueError(
+                f"translation_backend {self.translation_backend!r} is not one of: "
+                f"{accepted}. The engine routes only those names and sends every "
+                "other one down the nllb branch."
+            )
         if (
             isinstance(self.max_concurrent_sessions, bool)
             or not isinstance(self.max_concurrent_sessions, int)
             or self.max_concurrent_sessions < 1
         ):
             raise ValueError("max_concurrent_sessions must be a positive integer.")
+        if (
+            isinstance(self.max_sessions_per_client, bool)
+            or not isinstance(self.max_sessions_per_client, int)
+            or self.max_sessions_per_client < 0
+        ):
+            raise ValueError("max_sessions_per_client must be a non-negative integer.")
         self.session_idle_timeout = float(self.session_idle_timeout)
         if not math.isfinite(self.session_idle_timeout) or self.session_idle_timeout < 0:
             raise ValueError("session_idle_timeout must be finite and non-negative.")
@@ -234,14 +357,23 @@ class WhisperLiveKitConfig:
                 raise ValueError(
                     "sortformer_max_speakers must be an integer between 1 and 4."
                 )
-            if self.diarization_backend != "sortformer":
+            if self.diarization_backend not in ("sortformer", "mlx-sortformer"):
                 raise ValueError(
-                    "sortformer_max_speakers requires diarization_backend=sortformer."
+                    "sortformer_max_speakers requires diarization_backend=sortformer "
+                    "or mlx-sortformer."
                 )
+        if self.diarization and self.diarization_backend == "diart":
+            warnings.warn(
+                "The diart diarization backend is deprecated and may be removed in a "
+                "future release: Diart 0.9.2 requires NumPy below 2 and Python 3.12 "
+                "or older. Use diarization_backend=sortformer.",
+                FutureWarning,
+                stacklevel=2,
+            )
 
         # .en model suffix forces English for Whisper-family backends.
         if (
-            self.backend != "funasr"
+            self.backend not in ("funasr", "cohere")
             and self.model_size
             and self.model_size.endswith(".en")
         ):
@@ -265,28 +397,35 @@ class WhisperLiveKitConfig:
                     "canary_lid_min_conf must be between 0 and 1."
                 )
 
-        if self.backend != "funasr":
+        if declared_capabilities(self.backend, self.asr_model).requires_local_agreement:
+            # The declaration settles the policy, so this is not a correction the
+            # operator needs warning about: a window commit is committed by
+            # LocalAgreement and by nothing else.
+            self.backend_policy = "localagreement"
+
+        if self.backend == "cohere":
+            label = "Cohere Transcribe 2"
+            validate_cohere_language(self.lan)
+            self.model_size = self.model_path or self.model_dir or COHERE_MODELS.get(self.model_size, self.model_size)
+        elif self.backend == "funasr":
+            label = "FunASR"
+            if self.lan not in FUNASR_LANGUAGES:
+                supported = ", ".join(sorted(FUNASR_LANGUAGES))
+                raise ValueError(f"FunASR SenseVoiceSmall supports only: {supported}.")
+        else:
             return
 
         if self.backend_policy == "simulstreaming":
             logger.warning(
-                "FunASR requires LocalAgreement; using backend_policy=localagreement."
+                "%s requires LocalAgreement; using backend_policy=localagreement.", label
             )
             self.backend_policy = "localagreement"
         elif self.backend_policy != "localagreement":
-            raise ValueError("FunASR requires the LocalAgreement backend policy.")
-
-        if self.lan not in FUNASR_LANGUAGES:
-            supported = ", ".join(sorted(FUNASR_LANGUAGES))
-            raise ValueError(f"FunASR SenseVoiceSmall supports only: {supported}.")
+            raise ValueError(f"{label} requires the LocalAgreement backend policy.")
         if self.direct_english_translation:
-            raise ValueError(
-                "FunASR SenseVoiceSmall does not support direct English translation."
-            )
+            raise ValueError(f"{label} does not support direct English translation.")
         if self.buffer_trimming == "sentence" and self.lan == "auto":
-            raise ValueError(
-                "FunASR sentence trimming requires an explicit language."
-            )
+            raise ValueError(f"{label} sentence trimming requires an explicit language.")
 
     # ------------------------------------------------------------------
     # Factory helpers

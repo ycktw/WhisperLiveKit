@@ -11,14 +11,18 @@ Provides subcommands:
   wlk rm          — Delete downloaded models
   wlk check       — Verify system dependencies (ffmpeg, etc.)
   wlk diagnose    — Run pipeline diagnostics on audio file
+  wlk mcp         - Model Context Protocol server for LLM agents (stdio)
 """
 
 import importlib.util
 import logging
+import os
 import platform
 import sys
 
+from whisperlivekit.config import ASR_BACKENDS, COHERE_FILES, COHERE_MODELS, TRANSLATION_BACKENDS
 from whisperlivekit.timed_objects import format_subtitle_timestamp as _subtitle_timestamp
+from whisperlivekit.timed_objects import join_texts
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +32,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _module_available(name: str) -> bool:
-    return importlib.util.find_spec(name) is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
 
 
 def _gpu_info() -> str:
@@ -84,6 +91,16 @@ BACKENDS = [
         "devices": ["mlx"],
     },
     {
+        "id": "cohere",
+        "name": "Cohere Transcribe 2",
+        "module": "transformers.models.cohere_asr_v2",
+        "install": "pip install -e '.[cohere]'",
+        "description": "Cohere Transcribe 2 and Nano through LocalAgreement",
+        "policy": "localagreement",
+        "streaming": "chunk",
+        "devices": ["cuda", "mps", "cpu"],
+    },
+    {
         "id": "funasr",
         "name": "FunASR SenseVoice",
         "module": "funasr",
@@ -104,13 +121,37 @@ BACKENDS = [
         "devices": ["mlx"],
     },
     {
-        "id": "nemotron-mlx-asr",
-        "name": "Nemotron MLX ASR",
+        "id": "mlx-audio-asr",
+        "name": "mlx-audio ASR",
         "module": "mlx_audio",
         "install": "pip install whisperlivekit[nemotron-mlx-asr]",
-        "description": "NVIDIA Nemotron-3.5 streaming transducer on Apple Silicon (MLX, native timestamps)",
+        "description": (
+            "Any mlx-audio speech model on Apple Silicon (--asr-model): a Nemotron "
+            "streaming transducer, Cohere Transcribe 2, or another mlx-audio family"
+        ),
         "platform": "darwin-arm64",
         "streaming": "native",
+        "devices": ["mlx"],
+    },
+    {
+        "id": "nemotron-mlx-asr",
+        "name": "Nemotron MLX ASR (alias)",
+        "module": "mlx_audio",
+        "install": "pip install whisperlivekit[nemotron-mlx-asr]",
+        "description": "Alias of mlx-audio-asr with the Nemotron model (MLX, native timestamps)",
+        "platform": "darwin-arm64",
+        "streaming": "native",
+        "devices": ["mlx"],
+    },
+    {
+        "id": "cohere-mlx",
+        "name": "Cohere Transcribe 2 MLX (alias)",
+        "module": "mlx_audio",
+        "install": "pip install whisperlivekit[nemotron-mlx-asr]",
+        "description": "Alias of mlx-audio-asr with the Cohere model (MLX, word timestamps)",
+        "policy": "localagreement",
+        "platform": "darwin-arm64",
+        "streaming": "chunk",
         "devices": ["mlx"],
     },
     {
@@ -145,6 +186,35 @@ BACKENDS = [
         "devices": ["cuda"],
     },
     {
+        "id": "qwen3-streaming",
+        "name": "Qwen3 Streaming",
+        "module": "qwen_asr",
+        "install": "pip install 'whisperlivekit[qwen3-streaming]'",
+        "description": "Qwen3-ASR through HF Transformers with a bounded-recompute audio cache",
+        "streaming": "native",
+        "devices": ["cuda", "mps", "cpu"],
+    },
+    {
+        "id": "canary",
+        "name": "Canary",
+        "module": "nemo",
+        "install": "pip install 'whisperlivekit[canary]'",
+        "description": "NVIDIA Canary-1b-v2 through NeMo with LocalAgreement",
+        "policy": "localagreement",
+        "streaming": "chunk",
+        "devices": ["cuda", "cpu"],
+    },
+    {
+        "id": "mlx-qwen3-asr",
+        "name": "MLX Qwen3-ASR",
+        "module": "mlx_qwen3_asr",
+        "install": "pip install 'whisperlivekit[mlx-qwen3-asr]'",
+        "description": "Pure-MLX Qwen3-ASR (moona3k) on Apple Silicon — no torch/transformers",
+        "platform": "darwin-arm64",
+        "streaming": "native",
+        "devices": ["mlx"],
+    },
+    {
         "id": "openai-api",
         "name": "OpenAI API",
         "module": "openai",
@@ -163,10 +233,12 @@ BACKENDS = [
 # Whisper model sizes available across backends
 WHISPER_SIZES = [
     "tiny", "tiny.en", "base", "base.en", "small", "small.en",
-    "medium", "medium.en", "large-v1", "large-v2", "large-v3", "large-v3-turbo",
+    "medium", "medium.en", "large-v1", "large-v2", "large-v3", "large",
+    "large-v3-turbo", "turbo",
 ]
 
-# Faster-Whisper uses Systran HuggingFace repos
+# Repo ids faster-whisper downloads for each size. Used only when the package
+# is not importable; _faster_whisper_repos() prefers its own table.
 FASTER_WHISPER_REPOS = {
     "tiny": "Systran/faster-whisper-tiny",
     "tiny.en": "Systran/faster-whisper-tiny.en",
@@ -179,8 +251,20 @@ FASTER_WHISPER_REPOS = {
     "large-v1": "Systran/faster-whisper-large-v1",
     "large-v2": "Systran/faster-whisper-large-v2",
     "large-v3": "Systran/faster-whisper-large-v3",
-    "large-v3-turbo": "Systran/faster-distil-whisper-large-v3",
+    "large": "Systran/faster-whisper-large-v3",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
 }
+
+
+def _faster_whisper_repos() -> dict:
+    """Map model names to the repo ids faster-whisper loads at runtime."""
+    try:
+        from faster_whisper.utils import _MODELS
+    except Exception:
+        return FASTER_WHISPER_REPOS
+    return _MODELS
+
 
 # MLX Whisper repos from model_mapping.py
 MLX_WHISPER_REPOS = {
@@ -207,9 +291,17 @@ QWEN3_REPOS = {
     "0.6b": "Qwen/Qwen3-ASR-0.6B",
 }
 QWEN3_ALIGNER_REPO = "Qwen/Qwen3-ForcedAligner-0.6B"
+NEMOTRON_MLX_REPO = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
+COHERE_MLX_REPO = "mlx-community/cohere-transcribe-2.0-nano-8bit"
+CANARY_REPO = "nvidia/canary-1b-v2"
+# NeMo loads only <repo name>.nemo from the Hugging Face cache.
+CANARY_CHECKPOINT = "canary-1b-v2.nemo"
+# FunASR downloads through ModelScope, not Hugging Face.
+FUNASR_MODELSCOPE_ID = "iic/SenseVoiceSmall"
 
 # Model catalog: metadata for display in `wlk models`
-# params = approximate parameter count, disk = approximate download size
+# params = approximate parameter count, disk = approximate download size.
+# Optional fields are omitted when no published figure backs them.
 MODEL_CATALOG = [
     # Whisper family (available across faster-whisper, mlx-whisper, whisper backends)
     {"name": "tiny",            "family": "whisper", "params": "39M",   "disk": "75 MB",   "languages": 99,  "quality": "low",    "speed": "fastest"},
@@ -231,6 +323,19 @@ MODEL_CATALOG = [
     # Qwen3 vLLM GPU
     {"name": "qwen3-vllm:1.7b", "family": "qwen3-vllm", "params": "1.7B", "disk": "3.6 GB + aligner", "languages": 12, "quality": "good", "speed": "fast"},
     {"name": "qwen3-vllm:0.6b", "family": "qwen3-vllm", "params": "0.6B", "disk": "1.4 GB + aligner", "languages": 12, "quality": "fair", "speed": "fastest"},
+    # Qwen3 streaming (HF Transformers)
+    {"name": "qwen3-streaming:0.6b", "family": "qwen3-streaming", "params": "0.9B", "disk": "1.9 GB", "languages": 30},
+    {"name": "qwen3-streaming:1.7b", "family": "qwen3-streaming", "params": "2.3B", "disk": "4.7 GB", "languages": 30},
+    {"name": "mlx-qwen3-asr:0.6b", "family": "mlx-qwen3-asr", "params": "0.9B", "disk": "1.9 GB", "languages": 30},
+    {"name": "mlx-qwen3-asr:1.7b", "family": "mlx-qwen3-asr", "params": "2.3B", "disk": "4.7 GB", "languages": 30},
+    # Single-model backends
+    {"name": "mlx-audio-asr", "family": "mlx-audio-asr", "params": "600M", "disk": "1.3 GB"},
+    {"name": "nemotron-mlx-asr", "family": "nemotron-mlx-asr", "params": "600M", "disk": "1.3 GB"},
+    {"name": "cohere-mlx", "family": "cohere-mlx", "params": "600M", "disk": "0.57 GB", "languages": 14},
+    {"name": "canary", "family": "canary", "params": "978M", "disk": "6.4 GB", "languages": 25},
+    {"name": "cohere", "family": "cohere", "params": "2B", "disk": "4.3 GB", "languages": 14},
+    {"name": "cohere:nano", "family": "cohere", "params": "450M", "disk": "0.9 GB", "languages": 14},
+    {"name": "funasr", "family": "funasr", "disk": "0.9 GB", "languages": 5},
 ]
 
 
@@ -244,6 +349,14 @@ def _check_platform(backend: dict) -> bool:
     return True
 
 
+def _model_supported_on_platform(model: dict) -> bool:
+    """Apply backend platform restrictions to both CLI and MCP model lists."""
+    for backend in BACKENDS:
+        if backend["id"] in (model["name"], model["family"]) and not _check_platform(backend):
+            return False
+    return True
+
+
 def _is_installed(backend: dict) -> bool:
     return _module_available(backend["module"])
 
@@ -252,6 +365,17 @@ def _check_ffmpeg() -> bool:
     """Check if ffmpeg is available."""
     import shutil
     return shutil.which("ffmpeg") is not None
+
+
+def _whisper_cache_dir() -> str:
+    """Directory where the whisper backend keeps its .pt checkpoints."""
+    default = os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(os.getenv("XDG_CACHE_HOME", default), "whisper")
+
+
+def _whisper_checkpoint_key(url: str) -> str:
+    """Catalog key for a checkpoint URL, as _scan_downloaded_models reports it."""
+    return f"openai/whisper-{os.path.basename(url).rsplit('.', 1)[0]}"
 
 
 def _scan_downloaded_models() -> dict:
@@ -272,8 +396,7 @@ def _scan_downloaded_models() -> dict:
         pass
 
     # 2. Scan native Whisper cache (~/.cache/whisper)
-    import os
-    whisper_cache = os.path.join(os.getenv("XDG_CACHE_HOME", os.path.join(os.path.expanduser("~"), ".cache")), "whisper")
+    whisper_cache = _whisper_cache_dir()
     if os.path.isdir(whisper_cache):
         for f in os.listdir(whisper_cache):
             if f.endswith(".pt"):
@@ -321,12 +444,25 @@ def print_banner(config, host: str, port: int, ssl: bool = False):
         f"  Health:       {base_url}/health",
         "",
     ]
+    if getattr(config, "wyoming_uri", None):
+        lines.insert(-1, f"  Wyoming:      {config.wyoming_uri}")
     print("\n".join(lines), file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
 # `wlk models` subcommand
 # ---------------------------------------------------------------------------
+
+def _funasr_model_is_downloaded() -> bool:
+    """Check the ModelScope cache, which FunASR fills on first use."""
+    import os
+    default = os.path.join(os.path.expanduser("~"), ".cache", "modelscope")
+    models = os.path.join(os.path.expanduser(os.getenv("MODELSCOPE_CACHE") or default), "models")
+    owner, name = FUNASR_MODELSCOPE_ID.split("/")
+    # Current layout, then the older one the SDK still reads.
+    candidates = (os.path.join(models, f"{owner}--{name}"), os.path.join(models, owner, name))
+    return any(os.path.isdir(path) for path in candidates)
+
 
 def _model_is_downloaded(model_entry: dict, downloaded: dict) -> bool:
     """Check if a model catalog entry has been downloaded."""
@@ -336,7 +472,7 @@ def _model_is_downloaded(model_entry: dict, downloaded: dict) -> bool:
     if family == "whisper":
         # Check all whisper backends
         repos = [
-            FASTER_WHISPER_REPOS.get(name),
+            _faster_whisper_repos().get(name),
             MLX_WHISPER_REPOS.get(name),
             f"openai/whisper-{name}",
         ]
@@ -354,6 +490,19 @@ def _model_is_downloaded(model_entry: dict, downloaded: dict) -> bool:
             QWEN3_REPOS.get(size, "") in downloaded
             and QWEN3_ALIGNER_REPO in downloaded
         )
+    elif family in ("qwen3-streaming", "mlx-qwen3-asr"):
+        size = name.split(":")[1] if ":" in name else "0.6b"
+        return QWEN3_REPOS.get(size, "") in downloaded
+    elif family in ("mlx-audio-asr", "nemotron-mlx-asr"):
+        return NEMOTRON_MLX_REPO in downloaded
+    elif family == "cohere-mlx":
+        return COHERE_MLX_REPO in downloaded
+    elif family == "canary":
+        return CANARY_REPO in downloaded
+    elif family == "cohere":
+        return COHERE_MODELS[name.partition(":")[2] or "base"] in downloaded
+    elif family == "funasr":
+        return _funasr_model_is_downloaded()
     return False
 
 
@@ -370,6 +519,9 @@ def _best_backend_for_model(model_entry: dict) -> str:
         return "qwen3-vllm-metal"
     elif family == "qwen3-vllm":
         return "qwen3-vllm"
+    elif family in ("mlx-qwen3-asr", "qwen3-streaming", "mlx-audio-asr",
+                   "nemotron-mlx-asr", "cohere-mlx", "canary", "cohere", "funasr"):
+        return family
     elif family == "whisper":
         if is_apple and _module_available("mlx_whisper"):
             return "mlx-whisper"
@@ -427,10 +579,7 @@ def cmd_models():
 
     for m in MODEL_CATALOG:
         name = m["name"]
-        # Skip platform-incompatible models
-        if name == "voxtral-mlx" and not is_apple_silicon:
-            continue
-        if m["family"] == "qwen3-vllm-metal" and not is_apple_silicon:
+        if not _model_supported_on_platform(m):
             continue
 
         is_dl = _model_is_downloaded(m, downloaded)
@@ -440,11 +589,12 @@ def cmd_models():
         else:
             status = "\033[90mavailable\033[0m "
 
-        langs = str(m["languages"]) if m["languages"] < 99 else "99+"
+        languages = m.get("languages")
+        langs = "-" if languages is None else str(languages) if languages < 99 else "99+"
 
         print(
-            f"  {name:<20} {m['params']:>7}  {m['disk']:>8}  "
-            f"{m['quality']:<8} {m['speed']:<8} {langs:>5}  {status}"
+            f"  {name:<20} {m.get('params', '-'):>7}  {m.get('disk', '-'):>8}  "
+            f"{m.get('quality', '-'):<8} {m.get('speed', '-'):<8} {langs:>5}  {status}"
         )
 
     # --- Quick start ---
@@ -469,7 +619,21 @@ def _hf_download(repo_id: str, label: str):
     """Download a HuggingFace model repo to the local cache."""
     from huggingface_hub import snapshot_download
     print(f"  Downloading {label} ({repo_id})...")
-    path = snapshot_download(repo_id)
+    # The Canary repo also carries a safetensors copy the backend never loads.
+    allow_patterns = [CANARY_CHECKPOINT] if repo_id == CANARY_REPO else None
+    if repo_id in COHERE_MODELS.values():
+        allow_patterns = COHERE_FILES
+    path = snapshot_download(repo_id, allow_patterns=allow_patterns)
+    print(f"  Saved to: {path}")
+    return path
+
+
+def _whisper_download(repo_id: str, label: str):
+    """Download the .pt checkpoint the whisper backend loads at runtime."""
+    from whisperlivekit.whisper import _MODELS, _download
+    url = _MODELS[repo_id.removeprefix("openai/whisper-")]
+    print(f"  Downloading {label} ({url})...")
+    path = _download(url, _whisper_cache_dir(), False)
     print(f"  Saved to: {path}")
     return path
 
@@ -501,6 +665,39 @@ def _resolve_pull_target(spec: str):
         targets.append(("voxtral-mlx", VOXTRAL_MLX_REPO, "Voxtral Mini (MLX)"))
         return targets
 
+    if spec == "mlx-audio-asr":
+        # The backend's default model; --asr-model selects another family.
+        targets.append(("mlx-audio-asr", NEMOTRON_MLX_REPO, "Nemotron 3.5 ASR (MLX)"))
+        return targets
+
+    if spec == "nemotron-mlx-asr":
+        targets.append(("nemotron-mlx-asr", NEMOTRON_MLX_REPO, "Nemotron 3.5 ASR (MLX)"))
+        return targets
+
+    if spec == "cohere-mlx":
+        targets.append(("cohere-mlx", COHERE_MLX_REPO, "Cohere Transcribe 2 Nano (MLX)"))
+        return targets
+
+    if spec == "canary":
+        targets.append(("canary", CANARY_REPO, "Canary-1b-v2"))
+        return targets
+
+    if spec == "cohere" or backend_part == "cohere":
+        size = size_part if backend_part else "base"
+        if size in COHERE_MODELS:
+            return [("cohere", COHERE_MODELS[size], f"Cohere Transcribe 2 ({size})")]
+        print("  Cohere model sizes: base, nano")
+        return []
+
+    qwen_backend = backend_part or spec
+    if qwen_backend in ("qwen3-streaming", "mlx-qwen3-asr"):
+        qwen_size = size_part if backend_part else "0.6b"
+        if qwen_size not in QWEN3_REPOS:
+            print(f"  {qwen_backend} supports 0.6b and 1.7b")
+            return []
+        targets.append((qwen_backend, QWEN3_REPOS[qwen_size], f"Qwen3-ASR {qwen_size}"))
+        return targets
+
     # Handle qwen3-vllm-metal
     if backend_part == "qwen3-vllm-metal" or size_part.startswith("qwen3-vllm-metal"):
         qwen_size = size_part.split(":")[-1] if ":" in spec else "0.6b"
@@ -528,9 +725,10 @@ def _resolve_pull_target(spec: str):
     if backend_part:
         # Specific backend requested
         if backend_part == "faster-whisper":
-            repo = FASTER_WHISPER_REPOS.get(size_part)
+            repos = _faster_whisper_repos()
+            repo = repos.get(size_part)
             if not repo:
-                print(f"  Unknown size: {size_part}. Available: {', '.join(FASTER_WHISPER_REPOS.keys())}")
+                print(f"  Unknown size: {size_part}. Available: {', '.join(repos)}")
                 return []
             targets.append(("faster-whisper", repo, f"Faster Whisper {size_part}"))
         elif backend_part == "mlx-whisper":
@@ -540,8 +738,12 @@ def _resolve_pull_target(spec: str):
                 return []
             targets.append(("mlx-whisper", repo, f"MLX Whisper {size_part}"))
         elif backend_part == "whisper":
-            # OpenAI whisper downloads on first use; we can at least pull HF version
-            targets.append(("whisper", f"openai/whisper-{size_part}", f"Whisper {size_part}"))
+            from whisperlivekit.whisper import _MODELS as whisper_urls
+            url = whisper_urls.get(size_part)
+            if not url:
+                print(f"  Unknown size: {size_part}. Available: {', '.join(whisper_urls)}")
+                return []
+            targets.append(("whisper", _whisper_checkpoint_key(url), f"Whisper {size_part}"))
         else:
             print(f"  Unknown backend: {backend_part}")
             return []
@@ -555,19 +757,24 @@ def _resolve_pull_target(spec: str):
                 if repo:
                     targets.append(("mlx-whisper", repo, f"MLX Whisper {size_part}"))
             if _module_available("faster_whisper"):
-                repo = FASTER_WHISPER_REPOS.get(size_part)
+                repo = _faster_whisper_repos().get(size_part)
                 if repo:
                     targets.append(("faster-whisper", repo, f"Faster Whisper {size_part}"))
 
             if not targets:
                 # Fallback: download for any available backend
-                repo = FASTER_WHISPER_REPOS.get(size_part)
+                repo = _faster_whisper_repos().get(size_part)
                 if repo:
                     targets.append(("faster-whisper", repo, f"Faster Whisper {size_part}"))
         else:
             print(f"  Unknown model: {spec}")
             print(f"  Available sizes: {', '.join(WHISPER_SIZES)}")
-            print("  Other models: voxtral, voxtral-mlx, qwen3-vllm:1.7b, qwen3-vllm:0.6b, qwen3-vllm-metal:1.7b, qwen3-vllm-metal:0.6b")
+            print(
+                "  Other models: voxtral, voxtral-mlx, mlx-audio-asr, nemotron-mlx-asr, canary, "
+                "cohere, cohere:nano, "
+                "qwen3-streaming:0.6b, qwen3-streaming:1.7b, qwen3-vllm:1.7b, qwen3-vllm:0.6b, "
+                "qwen3-vllm-metal:1.7b, qwen3-vllm-metal:0.6b"
+            )
             return []
 
     return targets
@@ -586,7 +793,10 @@ def cmd_pull(spec: str):
 
     for backend_id, repo_id, label in targets:
         try:
-            _hf_download(repo_id, label)
+            if backend_id == "whisper":
+                _whisper_download(repo_id, label)
+            else:
+                _hf_download(repo_id, label)
         except Exception as e:
             print(f"  Failed to download {label}: {e}")
             return 1
@@ -596,9 +806,32 @@ def cmd_pull(spec: str):
     return 0
 
 
+def _add_backend_cli_argument(parser):
+    parser.add_argument(
+        "--backend", default="auto", choices=list(ASR_BACKENDS), metavar="BACKEND",
+        help="ASR backend (default: auto). One of: %(choices)s",
+    )
+
+
 def _add_diarization_cli_arguments(parser):
     """Add the diarization options shared by in-process CLI commands."""
     parser.add_argument("--diarization", action="store_true", help="Enable speaker diarization")
+    parser.add_argument(
+        "--diarization-backend",
+        choices=["sortformer", "diart", "mlx-sortformer"],
+        default=None,
+        help="Diarization backend. Default: sortformer.",
+    )
+    parser.add_argument(
+        "--sortformer-model-path",
+        default=None,
+        help=(
+            "Local Sortformer .nemo file, a directory containing exactly one "
+            ".nemo file, or a NeMo/Hugging Face model ID (an MLX model "
+            "directory or repo with mlx-sortformer). Default: the server's "
+            "default Sortformer checkpoint."
+        ),
+    )
     parser.add_argument(
         "--sortformer-max-speakers",
         type=int,
@@ -617,6 +850,10 @@ def _apply_diarization_cli_kwargs(parsed, kwargs):
     """Pass shared diarization CLI options into the pipeline config."""
     if parsed.diarization:
         kwargs["diarization"] = True
+    if getattr(parsed, "diarization_backend", None) is not None:
+        kwargs["diarization_backend"] = parsed.diarization_backend
+    if parsed.sortformer_model_path is not None:
+        kwargs["sortformer_model_path"] = parsed.sortformer_model_path
     if parsed.sortformer_max_speakers is not None:
         kwargs["sortformer_max_speakers"] = parsed.sortformer_max_speakers
 
@@ -637,7 +874,7 @@ def cmd_transcribe(args: list):
         description="Transcribe audio files offline using WhisperLiveKit.",
     )
     parser.add_argument("files", nargs="+", help="Audio files to transcribe")
-    parser.add_argument("--backend", default="auto", help="ASR backend (default: auto)")
+    _add_backend_cli_argument(parser)
     parser.add_argument("--model", default="base", dest="model_size", help="Model size (default: base)")
     parser.add_argument("--language", "--lan", default="auto", dest="lan", help="Language code (default: auto)")
     parser.add_argument("--format", default="text", choices=["text", "json", "srt", "vtt", "verbose_json"],
@@ -703,19 +940,20 @@ async def _transcribe_files(parsed):
         duration = len(load_audio_pcm(audio_path)) / (16000 * 2)
 
         if parsed.format == "text":
-            results.append(result.committed_text or result.text)
+            results.append(_final_text(result))
         elif parsed.format == "json":
-            results.append(json_module.dumps({"text": result.committed_text or result.text}))
+            results.append(json_module.dumps({"text": _final_text(result)}))
         elif parsed.format == "verbose_json":
-            results.append(json_module.dumps(
-                _format_verbose_json_result(result, duration, parsed.lan),
-                indent=2,
-            ))
+            # Not parsed.lan: a .en model sets the language to "en".
+            results.append(_format_verbose_json_result(result, duration, h.engine.config.lan))
         elif parsed.format in ("srt", "vtt"):
-            results.append(_format_subtitle(result, parsed.format))
+            results.append(_format_subtitle(result, parsed.format, duration=duration))
 
     # Output
-    output_text = "\n".join(results)
+    if parsed.format == "verbose_json":
+        output_text = json_module.dumps(results[0] if len(results) == 1 else results, indent=2)
+    else:
+        output_text = "\n".join(results)
     if parsed.output:
         with open(parsed.output, "w") as f:
             f.write(output_text)
@@ -724,11 +962,27 @@ async def _transcribe_files(parsed):
         print(output_text)
 
 
+def _final_text(result) -> str:
+    """Committed text, including words still waiting for a speaker, or the buffered text."""
+    return join_texts((result.committed_text, result.buffer_diarization)) or result.text
+
+
+def _unattributed_segment(result, duration: float) -> tuple[float, float, str] | None:
+    """Words the diarization never covered: they run from the last line to the end."""
+    from whisperlivekit.test_harness import _parse_time
+
+    text = result.buffer_diarization.strip()
+    if not text:
+        return None
+    start = _parse_time(result.lines[-1].get("end", "0:00:00")) if result.lines else 0.0
+    return start, max(start, duration), text
+
+
 def _format_verbose_json_result(result, duration: float, language: str) -> dict:
     """Format CLI verbose_json, with a fallback when no lines were finalized."""
-    from whisperlivekit.timed_objects import format_time
+    from whisperlivekit.timed_objects import format_time, reported_language
 
-    text = result.committed_text or result.text
+    text = _final_text(result)
     segments = [
         {
             "text": line.get("text", ""),
@@ -740,7 +994,16 @@ def _format_verbose_json_result(result, duration: float, language: str) -> dict:
         if line.get("text") and line.get("speaker", 0) != -2
     ]
 
-    if not segments and text.strip():
+    tail = _unattributed_segment(result, duration)
+    if tail:
+        start, end, tail_text = tail
+        segments.append({
+            "text": tail_text,
+            "start": format_time(start),
+            "end": format_time(end),
+            "speaker": None,
+        })
+    elif not segments and text.strip():
         segments.append({
             "text": text.strip(),
             "start": "0:00:00.00",
@@ -751,12 +1014,12 @@ def _format_verbose_json_result(result, duration: float, language: str) -> dict:
     return {
         "text": text,
         "duration": round(duration, 2),
-        "language": language,
+        "language": reported_language(language, (line.get("detected_language") for line in result.lines)),
         "segments": segments,
     }
 
 
-def _format_subtitle(result, fmt: str) -> str:
+def _format_subtitle(result, fmt: str, duration: float = 0.0) -> str:
     """Format result as SRT or VTT subtitles."""
     from whisperlivekit.test_harness import _parse_time
 
@@ -784,6 +1047,21 @@ def _format_subtitle(result, fmt: str) -> str:
         lines_out.append(line["text"])
         lines_out.append("")
 
+    tail = _unattributed_segment(result, duration)
+    # As in verbose_json, a short file may end with text but no finalized lines.
+    if not tail and not idx and result.buffer_transcription.strip():
+        tail = (0.0, duration, result.buffer_transcription.strip())
+    if tail and idx and tail[0] >= duration:
+        # No time left for a cue of its own: a zero-length one would never show.
+        lines_out[-2] = f"{lines_out[-2]} {tail[2]}"
+    elif tail and duration > 0:
+        start_s, end_s, text = tail
+        if fmt == "srt":
+            lines_out.append(str(idx + 1))
+        lines_out.append(f"{_subtitle_timestamp(start_s, fmt)} --> {_subtitle_timestamp(end_s, fmt)}")
+        lines_out.append(text)
+        lines_out.append("")
+
     return "\n".join(lines_out)
 
 
@@ -806,8 +1084,7 @@ def cmd_bench(args: list):
         prog="wlk bench",
         description="Benchmark WhisperLiveKit on public test audio.",
     )
-    parser.add_argument("--backend", default="auto",
-                        help="ASR backend (default: auto-detect)")
+    _add_backend_cli_argument(parser)
     parser.add_argument("--model", default="base", dest="model_size",
                         help="Model size (default: base)")
     parser.add_argument("--languages", "--lan", default=None,
@@ -818,7 +1095,14 @@ def cmd_bench(args: list):
     parser.add_argument("--continuous", action="store_true", help="Use the manifest's continuous streams")
     parser.add_argument("--repeats", type=int, default=1, help="Measured passes over each sample")
     parser.add_argument("--warmup", action="store_true", help="Record a separate startup/warmup sample per language")
-    parser.add_argument("--config", help="JSON object of additional engine options, including pinned model paths")
+    parser.add_argument("--config", help="Path to a JSON file of additional engine options, including pinned model paths")
+    parser.add_argument("--target-language", default=None,
+                        help="Also translate into this language code (e.g. zh). Requires "
+                             "--translation-backend or a translation backend in --config")
+    parser.add_argument("--translation-backend", default=None, choices=list(TRANSLATION_BACKENDS),
+                        help="Translation backend for --target-language (e.g. mlx-llm-mt)")
+    parser.add_argument("--mt-model", default=None,
+                        help="MT model for --translation-backend mlx-llm-mt (e.g. hy-mt2-1.8b-8bit)")
     parser.add_argument("--quick", action="store_true",
                         help="Quick mode: small subset for smoke tests")
     parser.add_argument("--json", default=None, dest="json_out",
@@ -831,6 +1115,11 @@ def cmd_bench(args: list):
                         help="Show detailed logs")
 
     parsed = parser.parse_args(args)
+
+    if parsed.translation_backend and not parsed.target_language:
+        parser.error("--translation-backend requires --target-language")
+    if parsed.mt_model and parsed.translation_backend != "mlx-llm-mt":
+        parser.error("--mt-model requires --translation-backend mlx-llm-mt")
 
     # Parse languages
     languages = None
@@ -879,6 +1168,14 @@ async def _run_bench_new(parsed, languages, categories):
             print(f"\r  [{i + 1}/{total}] {name}...{' ' * 20}",
                   end="", file=sys.stderr, flush=True)
 
+    engine_kwargs = json.loads(Path(parsed.config).read_text()) if parsed.config else {}
+    # Explicit flags win over the same key in --config.
+    for value, key in ((parsed.target_language, "target_language"),
+                       (parsed.translation_backend, "translation_backend"),
+                       (parsed.mt_model, "mlx_llm_mt_model")):
+        if value:
+            engine_kwargs[key] = value
+
     runner = BenchmarkRunner(
         backend=parsed.backend,
         model_size=parsed.model_size,
@@ -889,7 +1186,7 @@ async def _run_bench_new(parsed, languages, categories):
         on_progress=on_progress,
         samples=load_manifest(parsed.manifest, continuous=parsed.continuous) if parsed.manifest else None,
         repeats=parsed.repeats, warmup=parsed.warmup,
-        engine_kwargs=json.loads(Path(parsed.config).read_text()) if parsed.config else None,
+        engine_kwargs=engine_kwargs or None,
     )
 
     print("\n  Downloading benchmark samples (cached after first run)...",
@@ -926,7 +1223,7 @@ def cmd_listen(args: list):
         prog="wlk listen",
         description="Transcribe live microphone input in real-time.",
     )
-    parser.add_argument("--backend", default="auto", help="ASR backend (default: auto)")
+    _add_backend_cli_argument(parser)
     parser.add_argument("--model", default="base", dest="model_size", help="Model size (default: base)")
     parser.add_argument("--language", "--lan", default="auto", dest="lan", help="Language code (default: auto)")
     _add_diarization_cli_arguments(parser)
@@ -1132,7 +1429,12 @@ def cmd_run(args: list):
     parser.add_argument("model", nargs="?", default=None,
                         help="Model spec (e.g., voxtral, large-v3, faster-whisper:base)")
 
-    parsed, extra_args = parser.parse_known_args(args)
+    if "--help" in args or "-h" in args:
+        parser.parse_args(["--help"])
+    # Only a leading positional argument can be a model, not a server option's value.
+    model_args = args[:1] if args and not args[0].startswith("-") else []
+    parsed = parser.parse_args(model_args)
+    extra_args = args[len(model_args):]
 
     backend_flag = None
     model_flag = None
@@ -1146,11 +1448,13 @@ def cmd_run(args: list):
             None,
         )
         if catalog_match:
-            print(
-                f"\n  Model: {catalog_match['name']} "
-                f"({catalog_match['params']} params, {catalog_match['disk']})",
-                file=sys.stderr,
+            details = ", ".join(
+                text for text in (
+                    f"{catalog_match['params']} params" if "params" in catalog_match else "",
+                    catalog_match.get("disk", ""),
+                ) if text
             )
+            print(f"\n  Model: {catalog_match['name']} ({details})", file=sys.stderr)
             if backend_flag:
                 print(f"  Backend: {backend_flag}", file=sys.stderr)
             else:
@@ -1213,10 +1517,18 @@ def cmd_rm(spec: str):
             continue
 
         try:
-            # Try HuggingFace cache first
+            # Native whisper cache — the plain .pt file the runtime loads
+            path = downloaded.get(repo_id)
+            if path and os.path.isfile(path):
+                size = os.path.getsize(path)
+                size_str = f"{size / 1e6:.0f} MB"
+                os.remove(path)
+                print(f"  Deleted {label} ({path})", file=sys.stderr)
+                print(f"  Freed {size_str}", file=sys.stderr)
+                continue
+
             from huggingface_hub import scan_cache_dir
             cache_info = scan_cache_dir()
-            deleted = False
 
             for repo in cache_info.repos:
                 if repo.repo_id == repo_id:
@@ -1227,19 +1539,7 @@ def cmd_rm(spec: str):
                     print(f"  Deleting {label} ({repo_id})...", file=sys.stderr)
                     strategy.execute()
                     print(f"  Freed {size_str}", file=sys.stderr)
-                    deleted = True
                     break
-
-            if not deleted:
-                # Native whisper cache — plain file
-                import os
-                path = downloaded.get(repo_id)
-                if path and os.path.isfile(path):
-                    size = os.path.getsize(path)
-                    size_str = f"{size / 1e6:.0f} MB"
-                    os.remove(path)
-                    print(f"  Deleted {label} ({path})", file=sys.stderr)
-                    print(f"  Freed {size_str}", file=sys.stderr)
 
         except Exception as e:
             print(f"  Failed to delete {label}: {e}", file=sys.stderr)
@@ -1305,7 +1605,7 @@ def cmd_diagnose(args: list):
     )
     parser.add_argument("file", nargs="?", default=None,
                         help="Audio file to diagnose (default: built-in test sample)")
-    parser.add_argument("--backend", default="auto", help="ASR backend (default: auto)")
+    _add_backend_cli_argument(parser)
     parser.add_argument("--model", default="base", dest="model_size", help="Model size (default: base)")
     parser.add_argument("--language", "--lan", default="auto", dest="lan", help="Language code (default: auto)")
     parser.add_argument("--speed", type=float, default=1.0,
@@ -1713,6 +2013,7 @@ Commands:
   pull          Download models for offline use
   rm            Delete downloaded models
   check         Verify system dependencies
+  mcp           MCP server (stdio) giving LLM agents speech-to-text tools
 
 Examples:
   wlk                                    # Start server with defaults
@@ -1728,6 +2029,7 @@ Examples:
   wlk pull large-v3                      # Download model
   wlk rm large-v3                        # Delete downloaded model
   wlk check                              # Check dependencies
+  wlk mcp --model base --language en     # MCP server for Claude, Cursor, ...
 
 Run 'wlk <command> --help' for command-specific help.
 """)
@@ -1771,6 +2073,9 @@ def main():
         if subcmd == "run":
             cmd_run(sys.argv[2:])
             return
+        if subcmd == "mcp":
+            from whisperlivekit.mcp_server import main as mcp_main
+            sys.exit(mcp_main(sys.argv[2:]))
         if subcmd in ("-h", "--help", "help"):
             _print_help()
             return

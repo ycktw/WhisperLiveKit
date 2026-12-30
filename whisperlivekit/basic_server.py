@@ -2,7 +2,9 @@ import asyncio
 import hmac
 import logging
 import os
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, FastAPI, File, Form, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -11,12 +13,14 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.websockets import WebSocketState
 
 from whisperlivekit import AudioProcessor, TranscriptionEngine, get_inline_ui_html, parse_args
-from whisperlivekit.api_auth import websocket_token
+from whisperlivekit.api_auth import keep_query_tokens_out_of_server_logs, websocket_token
+from whisperlivekit.caption_events import validate_event_log_path
 from whisperlivekit.config import WhisperLiveKitConfig, parse_cors_origins
 from whisperlivekit.processing_queue import PipelineClosed, PipelineOverloaded
-from whisperlivekit.session_limits import WebSocketSessionLimitMiddleware
-from whisperlivekit.timed_objects import FrontData
+from whisperlivekit.session_limits import WebSocketSessionLimitMiddleware, deny_upgrade
+from whisperlivekit.timed_objects import FrontData, join_buffers, join_texts, reported_language
 from whisperlivekit.timed_objects import format_subtitle_timestamp as _srt_timestamp
+from whisperlivekit.tokens_alignment import TokensAlignment
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +36,22 @@ def _token_ok(candidate: Optional[str], connection=None) -> bool:
     expected = _API_TOKEN if settings is None else settings.api_token or os.environ.get("WLK_API_TOKEN") or None
     # compare_digest raises TypeError on str with non-ASCII characters, so compare UTF-8 bytes.
     return expected is None or bool(candidate) and hmac.compare_digest(candidate.encode(), expected.encode())
+
+
+async def _authorize_websocket(websocket: WebSocket, route: str = "WebSocket") -> bool:
+    """Admit the upgrade, or refuse it with HTTP 401 when the API token is wrong."""
+    if _token_ok(websocket_token(websocket), websocket):
+        return True
+    await deny_upgrade(
+        websocket,
+        status_code=401,
+        reason="invalid or missing API token",
+        close_code=4401,
+    )
+    logger.warning(
+        "%s rejected: invalid or missing API token (client=%s)", route, _client_host(websocket)
+    )
+    return False
 
 
 def _client_host(connection) -> str:
@@ -57,8 +77,21 @@ def _bearer_token(request: Request) -> Optional[str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # A configuration error (e.g. an unwritable --event-log path) must stop the
+    # server here rather than fail each connection as it opens the log.
+    validate_event_log_path(getattr(app.state.config, "event_log", None))
     app.state.transcription_engine = TranscriptionEngine(config=app.state.config)
-    yield
+    wyoming = None
+    if getattr(app.state.config, "wyoming_uri", None):
+        from whisperlivekit.wyoming_server import WyomingServer
+
+        wyoming = WyomingServer(app.state.transcription_engine, app.state.config)
+        await wyoming.start(app.state.config.wyoming_uri)
+    try:
+        yield
+    finally:
+        if wyoming is not None:
+            await wyoming.close()
 
 
 router = APIRouter()
@@ -106,12 +139,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
     # Authentication (when --api-token / WLK_API_TOKEN is set): accept the
     # token either as a query parameter or an Authorization: Bearer header.
-    ws_token = websocket_token(websocket)
-    if not _token_ok(ws_token, websocket):
-        await websocket.close(code=4401, reason="invalid or missing API token")
-        logger.warning(
-            "WebSocket rejected: invalid or missing API token (client=%s)", _client_host(websocket)
-        )
+    if not await _authorize_websocket(websocket):
         return
 
     # Read per-session options from query parameters
@@ -234,15 +262,24 @@ async def websocket_endpoint(websocket: WebSocket):
 async def deepgram_websocket_endpoint(websocket: WebSocket):
     """Deepgram-compatible live transcription WebSocket."""
     config, transcription_engine = _session_settings(websocket)
-    if not _token_ok(websocket_token(websocket), websocket):
-        await websocket.close(code=4401, reason="invalid or missing API token")
-        logger.warning(
-            "Deepgram WebSocket rejected: invalid or missing API token (client=%s)",
-            _client_host(websocket),
-        )
+    if not await _authorize_websocket(websocket, "Deepgram WebSocket"):
         return
     from whisperlivekit.deepgram_compat import handle_deepgram_websocket
     await handle_deepgram_websocket(websocket, transcription_engine, config)
+
+
+# ---------------------------------------------------------------------------
+# OpenAI Realtime-compatible transcription WebSocket  (/v1/realtime)
+# ---------------------------------------------------------------------------
+
+@router.websocket("/v1/realtime")
+async def openai_realtime_websocket_endpoint(websocket: WebSocket):
+    """OpenAI Realtime API transcription session WebSocket."""
+    config, transcription_engine = _session_settings(websocket)
+    if not await _authorize_websocket(websocket, "Realtime WebSocket"):
+        return
+    from whisperlivekit.openai_realtime import handle_openai_realtime_websocket
+    await handle_openai_realtime_websocket(websocket, transcription_engine, config)
 
 
 # ---------------------------------------------------------------------------
@@ -265,22 +302,51 @@ _OPENAI_RESPONSE_FORMATS = frozenset({
 _MAX_AUDIO_BYTES = 512 * 1024 * 1024
 
 
+def _index_is_last(data: bytes) -> bool:
+    """Whether this is an MP4 or MOV file with its index (moov) after the audio (mdat)."""
+    offset = 0
+    for _ in range(16):  # only a few small boxes come before these two
+        size, box = int.from_bytes(data[offset:offset + 4], "big"), data[offset + 4:offset + 8]
+        if box in (b"moov", b"mdat"):
+            return box == b"mdat"
+        if size < 8:
+            break
+        offset += size
+    return False
+
+
 async def _convert_to_pcm(audio_bytes: bytes) -> bytes:
-    """Convert audio with bounded output and a reaped process on every exit."""
+    """Convert an uploaded file to 16 kHz mono PCM."""
+    if not _index_is_last(audio_bytes):
+        return await _run_ffmpeg("-i", "pipe:0", stdin=audio_bytes)
+    # ffmpeg has to seek to that index, which it can only do in a file. With -f mov, only
+    # its MP4 demuxer reads that file, whatever the upload contains.
+    folder = tempfile.TemporaryDirectory(prefix="wlk-", ignore_cleanup_errors=True)
+    copying = asyncio.create_task(asyncio.to_thread(Path(folder.name, "audio").write_bytes, audio_bytes))
+    try:
+        await asyncio.shield(copying)
+        return await _run_ffmpeg("-nostdin", "-f", "mov", "-i", "audio", cwd=folder.name)
+    finally:
+        await asyncio.gather(copying, return_exceptions=True)  # a running thread can't be cancelled
+        await asyncio.to_thread(folder.cleanup)
+
+
+async def _run_ffmpeg(*source: str, stdin: bytes = b"", cwd: Optional[str] = None) -> bytes:
+    """Decode a source with bounded output and a reaped process on every exit."""
     from fastapi import HTTPException
 
     proc = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-i", "pipe:0",
+        "ffmpeg", *source,
         "-f", "s16le", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
         "-loglevel", "error", "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, cwd=cwd,
     )
 
     async def feed():
         try:
-            for offset in range(0, len(audio_bytes), 65536):
-                proc.stdin.write(audio_bytes[offset:offset + 65536])
+            for offset in range(0, len(stdin), 65536):
+                proc.stdin.write(stdin[offset:offset + 65536])
                 await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             pass  # ffmpeg's exit code and stderr explain an invalid input
@@ -304,7 +370,8 @@ async def _convert_to_pcm(audio_bytes: bytes) -> bytes:
         await feeder
         detail = await errors
         await proc.wait()
-        if proc.returncode != 0:
+        if proc.returncode != 0 or not pcm:
+            detail = detail or "no audio could be decoded"
             raise HTTPException(status_code=400, detail=f"Audio conversion failed: {detail}")
         return bytes(pcm)
     finally:
@@ -360,14 +427,21 @@ def _duration_usage(duration: float) -> dict:
     }
 
 
-def _format_openai_response(front_data, response_format: str, language: Optional[str], duration: float, diarization_enabled: bool = True) -> dict:
-    """Convert FrontData to OpenAI-compatible response."""
+def _format_openai_response(front_data, response_format: str, language: Optional[str], duration: float, diarization_enabled: bool = True, sep: str = " ") -> dict:
+    """Convert FrontData to OpenAI-compatible response.
+
+    ``sep`` is the separator of the backend's tokens (``AudioProcessor.sep``).
+    """
     d = front_data.to_dict()
     lines = d.get("lines", [])
 
+    # Text left in a buffer when the stream ended, e.g. words after the last
+    # audio the diarization covered.
+    tail = join_buffers(d.get("buffer_diarization", ""), d.get("buffer_transcription", ""), sep)
+
     # Combine all speech text (exclude silence segments)
     text_parts = [l["text"] for l in lines if l.get("text") and l.get("speaker", 0) != -2]
-    full_text = " ".join(text_parts).strip()
+    full_text = join_texts(text_parts + [tail])
 
     if response_format == "text":
         return full_text
@@ -402,7 +476,10 @@ def _format_openai_response(front_data, response_format: str, language: Optional
             })
             # Match the diarized_json top-level transcript style by preserving
             # speaker turns in the combined text instead of flattening them.
-            text_parts.append(f"{speaker}: {text}")
+            text_parts.append(f"{speaker}: {text.strip()}")
+        if tail:
+            # No speaker is known for this text, so it gets no segment.
+            text_parts.append(tail)
 
         return {
             "task": "transcribe",
@@ -437,6 +514,11 @@ def _format_openai_response(front_data, response_format: str, language: Optional
             if line.get("speaker") != -2 and line.get("text")
         ]
 
+    if tail:
+        # The buffers carry no timestamps: span the rest of the file.
+        start = seg_iter[-1][1] if seg_iter else 0.0
+        seg_iter.append((start, max(start, duration), tail, None))
+
     for start, end, text, real_tokens in seg_iter:
         segments.append({
             "id": len(segments),
@@ -445,13 +527,12 @@ def _format_openai_response(front_data, response_format: str, language: Optional
             "text": text,
         })
         if real_tokens:
-            for tok in real_tokens:
-                if tok.text and tok.text.strip():
-                    words.append({
-                        "word": tok.text.strip(),
-                        "start": round(tok.start, 2),
-                        "end": round(tok.end, 2),
-                    })
+            for word in TokensAlignment.words(real_tokens, sep):
+                words.append({
+                    "word": word.text,
+                    "start": round(word.start, 2),
+                    "end": round(word.end, 2),
+                })
         else:
             # Fallback: interpolate word timestamps from segment boundaries
             seg_words = text.split()
@@ -647,9 +728,13 @@ async def create_transcription(
     result = _format_openai_response(
         final_result,
         response_format,
-        language,
+        reported_language(
+            config.lan if language is None else language,
+            (line.detected_language for line in final_result.lines),
+        ),
         duration,
         diarization_enabled=diarization_enabled,
+        sep=getattr(processor, "sep", " "),
     )
 
     if isinstance(result, str):
@@ -677,9 +762,11 @@ def create_app(server_config: WhisperLiveKitConfig | None = None) -> FastAPI:
     """Build an ASGI application without reading the host process's arguments."""
     application = FastAPI(lifespan=lifespan)
     application.state.config = server_config if server_config is not None else WhisperLiveKitConfig()
+    keep_query_tokens_out_of_server_logs()
     application.add_middleware(
         WebSocketSessionLimitMiddleware,
         max_sessions=application.state.config.max_concurrent_sessions,
+        max_sessions_per_client=application.state.config.max_sessions_per_client,
     )
     application.add_middleware(
         CORSMiddleware,

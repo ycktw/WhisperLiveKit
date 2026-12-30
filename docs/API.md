@@ -28,6 +28,8 @@ curl http://localhost:8000/v1/audio/transcriptions \
 | `response_format`        | string   | `"json"` | `json`, `verbose_json`, `diarized_json`, `text`, `srt`, `vtt` |
 | `timestamp_granularities`| array    | `null`   | Accepted for compatibility |
 
+A file from which ffmpeg can't decode any audio returns HTTP 400 with the reason.
+
 **Response formats:**
 
 `json` (default):
@@ -55,6 +57,8 @@ curl http://localhost:8000/v1/audio/transcriptions \
   "usage": {"type": "duration", "seconds": 7}
 }
 ```
+
+`language` is the one requested, or the server's `--language` when the request has none. With auto-detection it is the language the backend detected, or `unknown` if the backend doesn't report one.
 
 `diarized_json`:
 
@@ -97,6 +101,11 @@ When no speech is detected, the endpoint still returns the schema selected by
 where applicable. Text and SRT responses are empty, while VTT contains its
 `WEBVTT` header.
 
+Text can still be buffered when the file ends, such as words after the last
+audio the diarization covered. It is added at the end of `text`. In
+`verbose_json`, `srt` and `vtt` it is one last segment that runs to the end of
+the file. `diarized_json` has no segment for it, because its speaker is unknown.
+
 ### GET /v1/models
 
 List the currently loaded model.
@@ -120,11 +129,12 @@ curl http://localhost:8000/health
 ### WS /v1/listen
 
 Compatibility-oriented subset of Deepgram's Live Transcription WebSocket.
-The adapter is verified with `deepgram-sdk==7.7.0`. Install that version and use
+To use it from Pipecat or LiveKit Agents, see [integrations.md](integrations.md).
+The adapter is verified with `deepgram-sdk==7.8.1`. Install that version and use
 only the parameters and messages documented below.
 
 ```bash
-pip install deepgram-sdk==7.7.0
+pip install deepgram-sdk==7.8.1
 ```
 
 ```python
@@ -158,13 +168,22 @@ async with deepgram.listen.v1.connect(
 
 **Supported Query Parameters:**
 
-- `language`: per-session source language
+- `language`: per-session source language. A region-tagged value such as
+  `en-US` or `pt_BR` selects its language (`en`, `pt`); the region is kept
+  only for backends that resolve it themselves (`nemotron-mlx-asr`).
+  `multi` selects automatic language detection, and results then carry
+  `languages` when the backend reports the language it detected. A malformed
+  tag is rejected when the connection opens
 - `context`: WLK extension for per-session terminology, names, or phrase-list
   text used as decoder context
 - `model`: accepted for SDK compatibility; the server's configured WLK backend
   remains authoritative
 - `encoding=linear16`: select raw signed 16-bit PCM input; requires
   `sample_rate=16000`
+- `encoding=mulaw`: select 8 kHz G.711 mu-law telephony input (Twilio,
+  Telnyx); requires `sample_rate=8000`. The session upsamples it to 16 kHz PCM
+- `encoding=alaw`: select 8 kHz G.711 A-law telephony input, which European
+  carriers send; requires `sample_rate=8000` and is upsampled the same way
 - `sample_rate=16000`: WLK's fixed input sample rate for raw PCM
 - `channels=1`: mono input; this is the only supported channel count
 - `interim_results=true|false`: emit revisable `is_final=false` hypotheses;
@@ -185,13 +204,27 @@ a final result and is deduplicated for that word timestamp.
 **Client Messages:**
 - Binary audio frames
 - `{"type": "KeepAlive"}`: keep the connection alive without advancing audio time
+- `{"type": "Finalize"}`: commit the pending hypothesis now and keep the
+  session open
 - `{"type": "CloseStream"}`: drain pending audio, receive final Results and
   summary Metadata, then close
 
-Deepgram's non-terminal `Finalize` control is rejected explicitly. WLK backends
-currently expose only a terminal flush, so accepting more audio afterward would
-silently lose it. Send `CloseStream` when the audio is complete. An empty binary
-frame is also rejected and is not treated as EOF.
+`Finalize` is queued after the available PCM. With linear16 input the server
+drains complete samples before queuing the flush. With encoded input, FFmpeg
+can still hold earlier audio when the flush is queued. Use linear16 when turn
+boundaries need to follow submitted samples. Each request is answered by exactly one `Results` message with
+`is_final=true` and `from_finalize=true`; its transcript is empty when nothing
+was pending. The answer never sets `speech_final`: a pause endpoint is still
+reported separately. With diarization enabled the answer waits for speaker
+attribution. If the flush has not completed 2 seconds after the request, the
+answer is sent with what is available and the remaining words follow as
+ordinary final results.
+
+`Finalize` ends the current utterance for the ASR backend. Under LocalAgreement
+the next words are decoded without the audio that precedes them. Send it at a
+pause, as voice-agent frameworks do after their own end-of-turn detection; in
+the middle of a word it splits that word. Send `CloseStream` when the audio is complete. An empty binary
+frame is rejected and is not treated as EOF.
 
 **Server Messages:**
 - `Metadata`: request metadata and the final stream summary
@@ -200,13 +233,171 @@ frame is also rejected and is not treated as EOF.
 - `UtteranceEnd`: finalized-word gap reached when configured
 - `SpeechStarted`: VAD speech begins when `vad_events=true`
 
+Final results contain whole words. When a backend emits one word over several
+tokens, they are published as a single word spanning those tokens. The last word
+of the transcript stays interim until the next word starts, a pause endpoint is
+reached, or the stream closes.
+
 **Limitations vs Deepgram:**
 - Self-hosted authentication uses the optional WLK API token rather than a
   Deepgram project key
 - Native ASR token timestamps are preserved when available; multi-word source
   tokens fall back to interpolation within their token span
-- Confidence scores are 0.0 (not available)
-- `Finalize` and channel-specific finalization are not supported
+- `confidence` is the backend's word probability when it provides one
+  (LocalAgreement with `faster-whisper` or `whisper`) and 0.0 otherwise. The
+  result-level value is the mean over its words, or 0.0 if any word has none
+- Channel-specific finalization is not supported
+
+---
+
+## OpenAI Realtime-Compatible WebSocket API
+
+### WS /v1/realtime
+
+Transcription sessions of the OpenAI Realtime API. Clients built for realtime
+transcription with `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` or `whisper-1`
+connect by pointing their base URL at WLK. The endpoint is verified with
+`openai[realtime]==3.65.0`; see [integrations.md](integrations.md#openai-realtime-clients)
+for a client example.
+
+The server accepts three client shapes on the same path:
+
+- GA: `session.update` with `session.type = "transcription"`, the shape of the
+  current SDK (`client.realtime.connect(extra_query={"intent": "transcription"})`).
+- Beta: `transcription_session.update`, sent by clients that connect with the
+  `OpenAI-Beta: realtime=v1` header (`client.beta.realtime.connect`). The header
+  selects beta server events from the first one.
+- vLLM: `session.update` with a top-level `model`, as sent by clients written for
+  vLLM's Voxtral realtime endpoint. Audio is then 16 kHz PCM16, and the server
+  answers with `transcription.delta` and `transcription.done`.
+
+`intent` and `model` in the URL are accepted and ignored: every session is a
+transcription session. Authentication uses the WLK API token as
+`Authorization: Bearer`, which is how OpenAI clients send their API key.
+
+**Session configuration** (GA field, beta field):
+
+- `audio.input.format`, `input_audio_format`: `audio/pcm` at 24000 Hz (`pcm16`),
+  `audio/pcmu` (`g711_ulaw`) or `audio/pcma` (`g711_alaw`). 24 kHz PCM is
+  resampled to 16 kHz; G.711 is decoded from 8 kHz and upsampled. Defaults to
+  24 kHz PCM
+- `audio.input.transcription`, `input_audio_transcription`:
+  - `language` selects the session language; a region tag such as `en-US` selects
+    its language. `languages` with one entry does the same, and with several
+    entries requests language detection. An unsupported language is answered
+    with an `error` event and the previous settings stay in effect
+  - `prompt` and `keywords` become the session decoder context, as `context`
+    does on the other endpoints. Backends without context support reject them
+  - `model` and `delay` are accepted and reported back; the server's backend
+    decides the model
+- `audio.input.turn_detection`, `turn_detection`: `server_vad` (the default when
+  the server's VAC is enabled) or `null`. `silence_duration_ms` (default 500) is
+  the pause that ends a turn; `threshold` and `prefix_padding_ms` are reported
+  back but WLK's VAC decides speech. `semantic_vad` is accepted and behaves like
+  `server_vad` with a 500 ms pause. Turn detection requires the VAC
+- `noise_reduction`, `include` and other fields are accepted and ignored;
+  `session.updated` reports them as `null`
+
+Audio format, language, prompt and turn detection are fixed once the first
+audio is appended; changing them afterwards is answered with an `error` event
+(`session_update_after_audio`).
+
+**Client events:**
+
+- `input_audio_buffer.append`: base64 audio in the session format
+- `input_audio_buffer.commit`: close the current item. Its text is completed
+  once the pending hypothesis is flushed (at most 2 seconds later); text decoded
+  after that belongs to the next item. A commit with no audio since the last
+  one is answered with `input_audio_buffer_commit_empty`. vLLM clients commit
+  once to start, which is ignored, and with `final: true` to finish
+- `input_audio_buffer.clear`: drop the text of the audio appended since the last
+  commit and answer `input_audio_buffer.cleared`
+- `session.update`, `transcription_session.update`: answered with
+  `session.updated` or `transcription_session.updated`
+
+Any other event, such as `response.create` or `conversation.item.create`, is
+answered with an `error` event (`unsupported_event`) and the session stays open.
+Binary frames and invalid JSON also get an `error` event.
+
+**Server events:**
+
+- `session.created` (beta: `transcription_session.created`) on connect, then
+  `session.updated` (beta: `transcription_session.updated`)
+- `input_audio_buffer.speech_started` and `input_audio_buffer.speech_stopped`
+  with server VAD. `speech_started` announces the `item_id` of the turn;
+  `speech_stopped` follows the pause that ends it, with `audio_end_ms` at the
+  start of that pause
+- `input_audio_buffer.committed` with `item_id` and `previous_item_id`, after a
+  VAD turn end or a client commit
+- `conversation.item.added` (beta: `conversation.item.created`): a user message
+  item with one `input_audio` content part whose transcript is `null`
+- `conversation.item.input_audio_transcription.delta`: `item_id`,
+  `content_index: 0` and the text that was just finalized
+- `conversation.item.input_audio_transcription.completed`: the item's
+  transcript, with `usage` of type `duration`
+- `conversation.item.done` (GA only): the item with its transcript
+- `input_audio_buffer.cleared`
+- `error`: `{"type", "code", "message", "param", "event_id"}`, where `event_id`
+  is the client event that caused it. Pipeline failures are sent with type
+  `server_error` and close the connection with code 1011
+
+Per item, deltas are append-only: text is sent only once it can no longer be
+revised, and the concatenation of an item's deltas equals its `completed`
+transcript. WLK transcribes while the user speaks, so deltas usually arrive
+before `input_audio_buffer.committed`. OpenAI documents that order for its
+streaming models; clients should key deltas by `item_id`.
+
+**Differences from OpenAI:**
+
+- The server's backend and model decide the transcript; `model` is not checked
+- No `logprobs`, no diarization segments, no noise reduction
+- A turn whose speech produced no text stays open and merges into the next turn
+- Punctuation that the backend adds to the last word of a turn after the turn
+  ended is dropped, since that item is already completed
+- `input_audio_buffer.clear` cannot unsend deltas of the cleared audio that were
+  already delivered; the cleared item is never committed or completed
+- The session closes after `--session-idle-timeout` seconds without a client
+  event, with an `error` event (`session_idle_timeout`) and close code 1001
+
+---
+
+## Wyoming Speech-to-Text
+
+`--wyoming-uri tcp://127.0.0.1:10300` also serves the
+[Wyoming protocol](https://github.com/OHF-Voice/wyoming) used by Home Assistant,
+Rhasspy and wyoming-satellite. The listener runs in the server process next to
+the HTTP API and shares its loaded model. Each connection gets its own session.
+See [integrations.md](integrations.md#home-assistant-wyoming) for Home Assistant.
+
+**Wyoming has no authentication, and `--api-token` does not apply to it.**
+Anyone who can reach the port can use the model. Bind it to localhost, or to an
+interface that only trusted hosts can reach.
+
+Events follow Wyoming 1.12:
+
+- `describe` is answered with `info`: one `asr` program, `whisperlivekit`, with
+  the configured model, the languages it accepts,
+  `supports_transcript_streaming: true` and `requires_external_vad: true` (the
+  client decides when the utterance ends).
+- `transcribe` (optional) selects the session language with `language`, like
+  `?language=` on `/asr`. A region tag such as `en-US` is reduced to `en`, and
+  `auto` requests detection. A language the backend does not support is
+  answered with an `error` event and the connection closes. `name` is ignored.
+- `audio-start`, `audio-chunk`, `audio-stop` carry raw PCM. 16 kHz 16-bit mono
+  is used as is. Other rates (8 to 192 kHz), sample widths (1 to 4 bytes) and
+  channel counts are mixed down to mono and resampled to 16 kHz.
+- While audio arrives the server sends `transcript-start`, then
+  `transcript-chunk` with the whole transcript so far each time it changes.
+  After `audio-stop` it sends the final `transcript` (`text`, and `language`
+  when known), then `transcript-stop`, and closes the connection. Clients that
+  do not stream wait for `transcript` and ignore the other events.
+- `ping` is answered with `pong`.
+- Unsupported audio, a malformed event, overload and decoder failures are sent
+  as an `error` event with `text` and `code`.
+
+Wyoming connections are limited to `--max-concurrent-sessions` (counted
+separately from WebSocket sessions) and closed after `--session-idle-timeout`
+seconds without an event.
 
 ---
 
@@ -245,12 +436,17 @@ wlk run voxtral                        # Pull voxtral + start server
 wlk run large-v3                       # Pull large-v3 + start server
 wlk run faster-whisper:base            # Specific backend + model
 wlk run qwen3-vllm-metal:0.6b          # Qwen3-ASR on Apple Silicon
+wlk run qwen3-streaming:0.6b --lan en  # Qwen3-ASR through HF Transformers
+wlk run canary --lan auto              # Canary-1b-v2 through NeMo
+wlk run cohere --lan pl --pcm-input    # Local Cohere Transcribe 2, Polish
 wlk run voxtral --lan fr --port 9000   # Extra server options passed through
 ```
 
 ### `wlk transcribe`
 
-Transcribe audio files offline (no server needed).
+Transcribe audio files offline (no server needed). If a file ends with buffered text but no finalized speech lines, SRT and VTT output use a single cue spanning the file. Otherwise the unstable buffered text is left out.
+
+With `--diarization`, the last words of a file can come after the last audio the diarization covered. They are added at the end of the text. In SRT, VTT and `verbose_json` they are one last cue or segment that runs to the end of the file, with `"speaker": null` in `verbose_json` because the speaker is unknown. A subtitle whose last cue already reaches the end of the file gets them in that cue.
 
 ```bash
 wlk transcribe audio.wav                          # Plain text output
@@ -260,6 +456,8 @@ wlk transcribe --backend voxtral audio.wav         # Specific backend
 wlk transcribe --model large-v3 --language fr *.wav # Multiple files
 wlk transcribe --output result.srt --format srt audio.wav
 ```
+
+With `--format verbose_json`, a single input produces one JSON object. Multiple inputs produce an array of objects in input order, both on stdout and with `--output`. `language` is the `--language` given, or `en` for a `.en` model. With auto-detection it is the language the backend detected, or `unknown` if the backend doesn't report one.
 
 ### `wlk bench`
 
@@ -302,6 +500,7 @@ Download models for offline use.
 ```bash
 wlk pull base                      # Download for best available backend
 wlk pull faster-whisper:large-v3   # Specific backend + model
+wlk pull whisper:large-v3-turbo    # .pt checkpoint for the whisper backend
 wlk pull voxtral                   # Voxtral HF model
 wlk pull qwen3-vllm-metal:0.6b    # Qwen3-ASR vLLM Metal 0.6B
 ```
@@ -376,8 +575,10 @@ asyncio.run(main())
 
 Both streaming routes share a server-configured session limit (64 per
 application/worker by default). When full, the server rejects the WebSocket
-upgrade with HTTP 403 before creating a processor or decoder. Retry after an
-existing session ends. Native `/asr` also closes with code 1001 after 60 seconds
+upgrade with HTTP 503 before creating a processor or decoder; a client over its
+own share (`--max-sessions-per-client`) gets HTTP 429. Retry after an existing
+session ends. An invalid or missing API token is refused with HTTP 401. With an
+ASGI server that lacks the WebSocket denial extension, all three are HTTP 403. Native `/asr` also closes with code 1001 after 60 seconds
 waiting for its next audio frame by default; ping/pong frames do not reset this
 timer. The settings are documented in [configuration](configuration.md).
 
@@ -567,7 +768,7 @@ All messages after the initial snapshot are diffs.
 | `status`                       | string | Always      | Same as full mode. |
 | `n_lines`                      | int    | Always      | Total number of lines the client should have after applying this diff. Use this to verify sync. |
 | `lines_pruned`                 | int    | Conditional | Number of lines to remove from the **front** of the client's line list. Only present when > 0. |
-| `new_lines`                    | array  | Conditional | Lines to append to the **end** of the client's line list. Only present when there are new lines. |
+| `new_lines`                    | array  | Conditional | New and changed lines. After pruning, they replace everything after the first `n_lines - len(new_lines)` lines of the client's line list. Only present when there are new or changed lines. |
 | `buffer_transcription`         | string | Always      | Replaces the previous buffer value. |
 | `buffer_diarization`           | string | Always      | Replaces the previous buffer value. |
 | `buffer_translation`           | string | Always      | Replaces the previous buffer value. |
@@ -635,11 +836,13 @@ def reconstruct_state(msg, lines):
     if n_pruned > 0:
         del lines[:n_pruned]
 
+    # A line that changed is sent again in new_lines, so drop the old copy.
     new_lines = msg.get("new_lines", [])
+    del lines[msg["n_lines"] - len(new_lines):]
     lines.extend(new_lines)
 
     # Volatile fields are replaced wholesale
-    return {
+    state = {
         "status": msg.get("status", ""),
         "lines": lines[:],
         "buffer_transcription": msg.get("buffer_transcription", ""),
@@ -647,8 +850,13 @@ def reconstruct_state(msg, lines):
         "buffer_translation": msg.get("buffer_translation", ""),
         "translation_error": msg.get("translation_error", ""),
         "remaining_time_transcription": msg.get("remaining_time_transcription", 0),
+        "remaining_time_transcription_processing": msg.get("remaining_time_transcription_processing", 0),
+        "remaining_time_transcription_policy": msg.get("remaining_time_transcription_policy", 0),
         "remaining_time_diarization": msg.get("remaining_time_diarization", 0),
     }
+    if msg.get("error"):
+        state["error"] = msg["error"]
+    return state
 ```
 
 ### Verification
@@ -703,7 +911,7 @@ is isolated per session and limited to 1000 characters.
 - SimulStreaming adds it to a per-session copy of the static prompt, so it does
   not scroll out as audio advances.
 - Whisper, Faster-Whisper, MLX Whisper, OpenAI API, and SimulStreaming support
-  this conditioning. FunASR, Canary, Qwen3, and Voxtral currently do not expose
+  this conditioning. FunASR, Canary, Cohere, Qwen3, and Voxtral currently do not expose
   a compatible prompt slot; requesting context with them returns HTTP 400 or a
   WebSocket error with close code 4400 before audio processing starts.
 

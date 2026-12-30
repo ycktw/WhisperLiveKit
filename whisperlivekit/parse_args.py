@@ -1,6 +1,8 @@
 
 from argparse import ArgumentParser, BooleanOptionalAction
 
+from whisperlivekit.config import ASR_BACKENDS, TRANSLATION_BACKENDS
+
 
 def build_parser():
     parser = ArgumentParser(description="Whisper FastAPI Online Server")
@@ -67,7 +69,10 @@ def build_parser():
         type=str,
         default=None,
         dest="sortformer_model_path",
-        help="Path to a local Sortformer .nemo file, a directory containing exactly one .nemo file, or a NeMo/Hugging Face model ID.",
+        help=(
+            "Path to a local Sortformer .nemo file, a directory containing exactly one .nemo file, or a NeMo/Hugging Face model ID. "
+            "With mlx-sortformer: a local MLX model directory or Hugging Face repo."
+        ),
     )
 
     parser.add_argument(
@@ -111,8 +116,8 @@ def build_parser():
         "--diarization-backend",
         type=str,
         default="sortformer",
-        choices=["sortformer", "diart"],
-        help="The diarization backend to use.",
+        choices=["sortformer", "diart", "mlx-sortformer"],
+        help="The diarization backend to use. diart is deprecated; use sortformer or mlx-sortformer.",
     )
 
     parser.add_argument(
@@ -194,7 +199,12 @@ def build_parser():
         type=str,
         default="base",
         dest='model_size',
-        help="Name size of the Whisper model to use (default: tiny). Suggested values: tiny.en,tiny,base.en,base,small.en,small,medium.en,medium,large-v1,large-v2,large-v3,large,large-v3-turbo. The model is automatically downloaded from the model hub if not present in model cache dir.",
+        help=(
+            "Model to load (default: base). For Cohere select base (2B), nano, a Hugging Face model ID, "
+            "or a local Transformers directory. Suggested Whisper sizes: tiny.en,tiny,base.en,base,"
+            "small.en,small,medium.en,medium,large-v1,large-v2,large-v3,large-v3-turbo. "
+            "Weights are downloaded on first use."
+        ),
     )
 
     parser.add_argument(
@@ -252,8 +262,8 @@ def build_parser():
         "--backend",
         type=str,
         default="auto",
-        choices=["auto", "mlx-whisper", "faster-whisper", "whisper", "openai-api", "funasr", "voxtral", "voxtral-mlx", "nemotron-mlx-asr", "qwen3-vllm", "qwen3-vllm-metal", "qwen3-streaming", "canary"],
-        help="Select the ASR backend implementation. Use 'funasr' for SenseVoiceSmall through LocalAgreement (zh/yue/en/ja/ko or auto). Use 'qwen3-vllm' for Qwen3-ASR through in-process vLLM with ForcedAligner on GPU. Use 'qwen3-vllm-metal' for Qwen3-ASR through vllm-metal in-process STT on Apple Silicon. Use 'qwen3-streaming' for Qwen3-ASR through plain HF Transformers with a bounded-recompute audio cache (CUDA/MPS/CPU, no vLLM; requires an explicit --language). Use 'canary' for NVIDIA Canary through NeMo on CUDA or CPU with LocalAgreement.",
+        choices=list(ASR_BACKENDS),
+        help="Select the ASR backend implementation. Use 'mlx-audio-asr' for any mlx-audio speech model (--asr-model picks the family: Nemotron's RNNT transducer, Cohere Transcribe 2 through MLX, or any other mlx-audio STT repository); 'nemotron-mlx-asr' and 'cohere-mlx' are aliases for it that keep their own model flags. Use 'cohere' for local Cohere Transcribe 2 through LocalAgreement. Use 'funasr' for SenseVoiceSmall through LocalAgreement (zh/yue/en/ja/ko or auto). Use 'qwen3-vllm' for Qwen3-ASR through in-process vLLM with ForcedAligner on GPU. Use 'qwen3-vllm-metal' for Qwen3-ASR through vllm-metal in-process STT on Apple Silicon. Use 'qwen3-streaming' for Qwen3-ASR through plain HF Transformers with a bounded-recompute audio cache (CUDA/MPS/CPU, no vLLM; requires an explicit --language). Use 'canary' for NVIDIA Canary through NeMo on CUDA or CPU with LocalAgreement.",
     )
     parser.add_argument(
         "--no-vac",
@@ -300,8 +310,16 @@ def build_parser():
         help="Maximum simultaneous WebSocket sessions per application/worker (default: 64). Excess handshakes are rejected before starting a decoder.",
     )
     parser.add_argument(
+        "--max-sessions-per-client", type=int, default=0,
+        help="Maximum simultaneous WebSocket sessions from one client address per application/worker (default: 0, no per-client limit). Behind a reverse proxy, set --forwarded-allow-ips so the address is the real client.",
+    )
+    parser.add_argument(
         "--session-idle-timeout", type=float, default=60.0,
-        help="Seconds to wait for the next native /asr audio frame (default: 60; 0 disables). Deepgram retains its 30-second timeout and KeepAlive protocol.",
+        help="Seconds to wait for the next native /asr audio frame or Wyoming event (default: 60; 0 disables). Deepgram retains its 30-second timeout and KeepAlive protocol.",
+    )
+    parser.add_argument(
+        "--wyoming-uri", type=str, default=None, dest="wyoming_uri",
+        help="Also serve the Wyoming speech-to-text protocol (Home Assistant, Rhasspy) on this URI, e.g. tcp://127.0.0.1:10300. Wyoming has no authentication. Default: off.",
     )
     parser.add_argument(
         "--cors-origins",
@@ -566,6 +584,49 @@ def build_parser():
     qwen3_streaming_group = parser.add_argument_group(
         'Qwen3 streaming backend arguments (only used with --backend qwen3-streaming)'
     )
+    # MLX Qwen3-ASR backend arguments (pure-MLX, --backend mlx-qwen3-asr)
+    mlx_qwen3_group = parser.add_argument_group(
+        'MLX Qwen3-ASR backend arguments (only used with --backend mlx-qwen3-asr)'
+    )
+    mlx_qwen3_group.add_argument(
+        "--mlx-qwen3-asr-model",
+        type=str,
+        default="Qwen/Qwen3-ASR-0.6B",
+        dest="mlx_qwen3_asr_model",
+        help="Hugging Face model id for mlx-qwen3-asr (default: Qwen/Qwen3-ASR-0.6B; "
+        "also Qwen/Qwen3-ASR-1.7B).",
+    )
+    mlx_qwen3_group.add_argument(
+        "--mlx-qwen3-asr-context",
+        type=str,
+        default="",
+        dest="mlx_qwen3_asr_context",
+        help="Hotword bias context (space-separated terms) passed as the system prompt. "
+        "Steers recognition toward proper nouns; empty = off.",
+    )
+    mlx_qwen3_group.add_argument(
+        "--mlx-qwen3-asr-chunk-sec",
+        type=float,
+        default=2.0,
+        dest="mlx_qwen3_asr_chunk_sec",
+        help="Streaming chunk size in seconds (default 2.0).",
+    )
+    mlx_qwen3_group.add_argument(
+        "--mlx-qwen3-asr-max-context-sec",
+        type=float,
+        default=30.0,
+        dest="mlx_qwen3_asr_max_context_sec",
+        help="Bounded rolling context window in seconds (default 30.0).",
+    )
+    mlx_qwen3_group.add_argument(
+        "--mlx-qwen3-asr-finalization-mode",
+        type=str,
+        default="accuracy",
+        choices=["accuracy", "latency"],
+        dest="mlx_qwen3_asr_finalization_mode",
+        help="Finalization mode (default accuracy). mlx-qwen3-asr 0.4.x decodes the "
+        "pending tail in both modes; the flag is kept for API compatibility.",
+    )
     qwen3_streaming_group.add_argument(
         "--qwen3-streaming-chunk-sec",
         type=float,
@@ -700,7 +761,7 @@ def build_parser():
     )
 
     # SimulStreaming-specific arguments
-    simulstreaming_group = parser.add_argument_group('SimulStreaming arguments (only used with --backend simulstreaming)')
+    simulstreaming_group = parser.add_argument_group('SimulStreaming arguments (only used with --backend-policy simulstreaming)')
 
     simulstreaming_group.add_argument(
         "--disable-fast-encoder",
@@ -876,33 +937,67 @@ def build_parser():
         help="Minimum LID confidence (0-1) required to lock the detected language.",
     )
 
-    # Nemotron MLX ASR backend arguments
-    nemotron_group = parser.add_argument_group(
-        "Nemotron MLX ASR arguments (only used with --backend nemotron-mlx-asr)"
+    # mlx-audio ASR backend arguments
+    mlx_audio_group = parser.add_argument_group(
+        "mlx-audio ASR arguments (only used with --backend mlx-audio-asr)"
     )
-    nemotron_group.add_argument(
+    mlx_audio_group.add_argument(
+        "--asr-model",
+        type=str,
+        default="",
+        dest="asr_model",
+        help="mlx-audio speech model id (HuggingFace repo or local path). The "
+             "repository decides the family and how it streams: a Nemotron "
+             "transducer commits mid-stream, Cohere Transcribe 2 is re-decoded "
+             "window by window under LocalAgreement. Default "
+             "mlx-community/nemotron-3.5-asr-streaming-0.6b.",
+    )
+    mlx_audio_group.add_argument(
         "--nemotron-mlx-asr-model",
         type=str,
         default="mlx-community/nemotron-3.5-asr-streaming-0.6b",
         dest="nemotron_mlx_asr_model",
-        help="Nemotron ASR model id (HuggingFace or local path). "
-             "Default mlx-community/nemotron-3.5-asr-streaming-0.6b.",
+        help="Alias: the model id for --backend nemotron-mlx-asr, which is "
+             "--backend mlx-audio-asr with this model. Prefer --asr-model.",
     )
-    nemotron_group.add_argument(
+    mlx_audio_group.add_argument(
         "--nemotron-mlx-asr-att-context",
         type=int,
         nargs=2,
         default=[56, 6],
         dest="nemotron_mlx_asr_att_context",
-        help="Encoder attention context [left, right] in subsampled frames. "
-             "Default 56 6 (left cache, right+1 feed chunk).",
+        help="Encoder attention context [left, right] in subsampled frames, for "
+             "the RNNT transducer profile. Default 56 6 (left cache, right+1 "
+             "feed chunk).",
     )
+    mlx_audio_group.add_argument(
+        "--cohere-mlx-model",
+        type=str,
+        default="mlx-community/cohere-transcribe-2.0-nano-8bit",
+        dest="cohere_mlx_model",
+        help="Alias: the model id for --backend cohere-mlx, which is "
+             "--backend mlx-audio-asr with this model. Prefer --asr-model.",
+    )
+
+    parser.add_argument(
+        "--event-log",
+        type=str,
+        default=None,
+        metavar="PATH",
+        dest="event_log",
+        help="Append the caption event stream (transcription/translation "
+        "provisional and final) to PATH as JSONL, one line per event, written "
+        "as each event is emitted. Each line carries the writing session's id, "
+        "so sessions sharing one PATH stay separable. An unwritable PATH is "
+        "rejected at startup.",
+    )
+
     translation_group = parser.add_argument_group("Translation backend")
     translation_group.add_argument(
         "--translation-backend",
         type=str,
         default="nllb",
-        choices=["nllb", "alignatt", "mlx-llm-mt", "hunyuan-mlx"],
+        choices=list(TRANSLATION_BACKENDS),
         help="Translation engine for --target-language: 'nllb' (in-process, "
         "CPU-friendly) or 'alignatt' (Alignatt4LLM sidecar over WebSocket, "
         "streaming LLM translation with attention-gated commits; requires a "
