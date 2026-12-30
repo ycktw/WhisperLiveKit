@@ -127,6 +127,7 @@ class WhisperLiveKitConfig:
     # Optional JSONL path: records the caption event stream, one line per
     # event, tagged with the writing session's id (see docs/configuration.md).
     event_log: Optional[str] = None
+    transcript_output: Optional[str] = None
     translate_on_complete: bool = False
     diarization: bool = False
     punctuation_split: bool = False

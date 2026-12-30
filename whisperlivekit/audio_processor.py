@@ -101,6 +101,7 @@ class AudioProcessor:
     # every guarded emission site skips. __init__ replaces it with the session's
     # real tap.
     event_tap: EventTap = EventTap()
+    transcript_log = None
 
     def __init__(self, **kwargs: Any) -> None:
         """Initialize the audio processor with configuration, models, and state."""
@@ -130,6 +131,11 @@ class AudioProcessor:
 
         # Audio processing settings
         self.args = models.args
+        transcript_path = getattr(self.args, "transcript_output", None)
+        if transcript_path:
+            from whisperlivekit.transcript_log import TranscriptLog
+
+            self.transcript_log = TranscriptLog(transcript_path)
         configured_pause_segmentation_seconds = getattr(
             self.args,
             "pause_segmentation_seconds",
@@ -674,7 +680,11 @@ class AudioProcessor:
                     self.state.new_tokens.extend(final_tokens)
                     self.state.new_tokens_buffer = _buffer_transcript
                     self._prune_state_tokens()
+                if self.transcript_log:
+                    self.transcript_log.add(final_tokens, self.beg_loop, self.sep)
                 await self._queue_tokens_for_translation(final_tokens)
+            if self.transcript_log:
+                self.transcript_log.flush(self.beg_loop, self.sep)
             # End of stream finalizes the last segment even without punctuation
             await self._flush_pending_translation_tokens()
         except Exception as e:
@@ -886,6 +896,10 @@ class AudioProcessor:
                             prov_text,
                         )
 
+                if self.transcript_log:
+                    self.transcript_log.add(new_tokens, self.beg_loop, self.sep)
+                    if segmentation_silence is not None:
+                        self.transcript_log.flush(self.beg_loop, self.sep)
                 await self._queue_tokens_for_translation(new_tokens)
                 await self._queue_hypothesis_tail_for_translation(_buffer_transcript)
                 if isinstance(item, Silence) and item.is_starting:
@@ -1161,6 +1175,12 @@ class AudioProcessor:
         if created_tasks:
             await asyncio.gather(*created_tasks, return_exceptions=True)
         logger.info("All processing tasks cancelled or finished.")
+
+        if self.transcript_log:
+            try:
+                self.transcript_log.flush(self.beg_loop, self.sep)
+            except OSError:
+                logger.exception("Could not finish writing the transcript log")
 
         # The producers have stopped, so the event log can be closed here.
         if self._event_log is not None:

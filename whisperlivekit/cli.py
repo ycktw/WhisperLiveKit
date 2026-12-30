@@ -1228,23 +1228,23 @@ def cmd_listen(args: list):
     parser.add_argument("--language", "--lan", default="auto", dest="lan", help="Language code (default: auto)")
     _add_diarization_cli_arguments(parser)
     parser.add_argument("--output", "-o", default=None, help="Save transcription to file on exit")
+    parser.add_argument("--device", help="Input device name or ID (default: system input)")
+    parser.add_argument("--transcript-output", metavar="PATH",
+                        help="Append confirmed transcript sentences with timestamps to PATH")
+    parser.add_argument("--backend-policy", choices=("localagreement", "simulstreaming"),
+                        help="Streaming policy to use for the selected backend")
     parser.add_argument("--verbose", "-v", action="store_true", help="Show detailed logs")
 
     parsed = parser.parse_args(args)
 
-    try:
-        import sounddevice  # noqa: F401
-    except ImportError:
-        print("\n  sounddevice is required for microphone input.", file=sys.stderr)
-        print("  Install it with:  pip install sounddevice\n", file=sys.stderr)
-        sys.exit(1)
-
     import asyncio
 
-    if not parsed.verbose:
-        asyncio.run(_listen_quiet(parsed))
-    else:
-        asyncio.run(_listen_main(parsed))
+    try:
+        asyncio.run(_listen_main(parsed) if parsed.verbose else _listen_quiet(parsed))
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f"{exc}\n")
 
 
 async def _listen_quiet(parsed):
@@ -1261,14 +1261,29 @@ async def _listen_quiet(parsed):
 
 async def _listen_main(parsed):
     """Live microphone transcription loop."""
-    import numpy as np
-    import sounddevice as sd
+    import asyncio
 
+    from whisperlivekit.microphone import pulse_source, select_microphone, uses_pulse
+    from whisperlivekit.transcript_log import validate_transcript_path
     from whisperlivekit.test_harness import TestHarness
 
     SAMPLE_RATE = 16000
     BLOCK_SIZE = int(SAMPLE_RATE * 0.5)  # 500ms chunks
 
+    pulse = uses_pulse(parsed.device)
+    if pulse:
+        device = pulse_source(parsed.device)
+    else:
+        try:
+            import sounddevice as sd
+        except (ImportError, OSError) as exc:
+            raise RuntimeError("Microphone input requires sounddevice and PortAudio. Install WhisperLiveKit with the listen extra.") from exc
+        device = None
+        if parsed.device is not None:
+            inputs = [(i, item["name"]) for i, item in enumerate(sd.query_devices()) if item["max_input_channels"]]
+            device = select_microphone(inputs, parsed.device)
+
+    validate_transcript_path(parsed.transcript_output)
     kwargs = {
         "model_size": parsed.model_size,
         "lan": parsed.lan,
@@ -1276,6 +1291,10 @@ async def _listen_main(parsed):
     }
     if parsed.backend != "auto":
         kwargs["backend"] = parsed.backend
+    if parsed.backend_policy:
+        kwargs["backend_policy"] = parsed.backend_policy
+    if parsed.transcript_output:
+        kwargs["transcript_output"] = parsed.transcript_output
     _apply_diarization_cli_kwargs(parsed, kwargs)
 
     out = sys.stderr
@@ -1315,41 +1334,58 @@ async def _listen_main(parsed):
 
         h.on_update(on_state_update)
 
-        # Bridge sounddevice thread -> async event loop
-        import asyncio
-        feed_queue = asyncio.Queue()
-        loop = asyncio.get_running_loop()
-
-        def audio_callback(indata, frames, time_info, status):
-            pcm = (indata[:, 0] * 32767).astype(np.int16).tobytes()
-            loop.call_soon_threadsafe(feed_queue.put_nowait, pcm)
-
-        try:
-            stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="float32",
-                blocksize=BLOCK_SIZE,
-                callback=audio_callback,
+        if pulse:
+            capture = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "pulse", "-fragment_size", "6400", "-i", device,
+                "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
+                stdout=asyncio.subprocess.PIPE, start_new_session=True,
             )
-            stream.start()
-        except Exception as e:
-            out.write(f"\n  Could not open microphone: {e}\n")
-            out.write("  Check that a microphone is connected and permissions are granted.\n\n")
-            return
+        else:
+            feed_queue = asyncio.Queue(maxsize=16)
+            loop = asyncio.get_running_loop()
+
+            def enqueue(pcm):
+                if not feed_queue.full():
+                    feed_queue.put_nowait(pcm)
+                else:
+                    logging.getLogger(__name__).warning("Microphone input queue is full; dropping audio")
+
+            def audio_callback(indata, frames, time_info, status):
+                loop.call_soon_threadsafe(enqueue, bytes(indata))
+
+            try:
+                stream = sd.RawInputStream(
+                    device=device, samplerate=SAMPLE_RATE, channels=1,
+                    dtype="int16", blocksize=BLOCK_SIZE, callback=audio_callback,
+                )
+                stream.start()
+            except sd.PortAudioError as exc:
+                raise RuntimeError(f"Could not open microphone: {exc}") from exc
 
         try:
             while True:
-                try:
-                    pcm_data = await asyncio.wait_for(feed_queue.get(), timeout=0.1)
-                    await h.feed_pcm(pcm_data, speed=0)
-                except asyncio.TimeoutError:
-                    pass
-        except KeyboardInterrupt:
-            pass
+                if pulse:
+                    try:
+                        pcm_data = await capture.stdout.readexactly(BLOCK_SIZE * 2)
+                    except asyncio.IncompleteReadError as exc:
+                        if exc.partial:
+                            await h.feed_pcm(exc.partial, speed=0)
+                        raise RuntimeError("Microphone capture stopped. Check the input and FFmpeg output.") from exc
+                else:
+                    pcm_data = await feed_queue.get()
+                await h.feed_pcm(pcm_data, speed=0)
         finally:
-            stream.stop()
-            stream.close()
+            if pulse:
+                if capture.returncode is None:
+                    try:
+                        capture.kill()
+                    except ProcessLookupError:
+                        pass
+                await capture.communicate()
+            else:
+                stream.stop()
+                stream.close()
 
             out.write("\r\033[K\n  Finishing...\n")
             out.flush()

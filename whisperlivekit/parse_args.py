@@ -980,6 +980,11 @@ def build_parser():
     )
 
     parser.add_argument(
+        "--transcript-output", metavar="PATH",
+        help="Append confirmed transcript sentences with timestamps to PATH.",
+    )
+
+    parser.add_argument(
         "--event-log",
         type=str,
         default=None,
